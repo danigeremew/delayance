@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import { useEffect, useState, type FormEvent } from 'react';
-import { AuthField, AuthShell } from '@/components/auth/auth-shell';
+import { AuthMessage, AuthShell, AuthSubmit, PasswordField } from '@/components/auth/auth-shell';
 import { submitAuth } from '@/lib/auth-forms';
 export default function ResetPasswordPage() {
   const [token, setToken] = useState('');
@@ -39,43 +39,37 @@ export default function ResetPasswordPage() {
       description="Create a strong password for your Delayance account."
     >
       {!token && !done ? (
-        <p className="auth-message" role="alert">
+        <AuthMessage tone="error">
           This reset link is missing or invalid.{' '}
           <Link href="/forgot-password">Request another link</Link>.
-        </p>
+        </AuthMessage>
       ) : (
-        <form onSubmit={submit}>
+        <form className="au-form" onSubmit={submit}>
           {!done && (
             <>
-              <AuthField
+              <PasswordField
                 id="password"
                 label="New password"
-                type="password"
                 value={password}
                 onChange={setPassword}
                 autoComplete="new-password"
               />
-              <AuthField
+              <PasswordField
                 id="confirmPassword"
                 label="Confirm password"
-                type="password"
                 value={confirmPassword}
                 onChange={setConfirmPassword}
                 autoComplete="new-password"
               />
             </>
           )}
-          {message && (
-            <p className="auth-message" role={done ? 'status' : 'alert'}>
-              {message}
-            </p>
-          )}
+          {message && <AuthMessage tone={done ? 'info' : 'error'}>{message}</AuthMessage>}
           {!done && (
-            <button className="primary-btn" type="submit" disabled={loading}>
-              {loading ? 'Updating…' : 'Update password'}
-            </button>
+            <AuthSubmit busy={loading} busyLabel="Updating…">
+              Update password
+            </AuthSubmit>
           )}
-          <p className="signup">
+          <p className="au-alt">
             <Link href="/login">Back to sign in</Link>
           </p>
         </form>

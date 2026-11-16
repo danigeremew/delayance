@@ -1,113 +1,146 @@
-import Image from 'next/image';
-import type { ReactNode } from 'react';
+'use client';
+import Link from 'next/link';
+import { useId, useState, type ReactNode } from 'react';
+import { Icon, type IconName } from '@/components/welcome/icons';
+import { LogoMark } from '@/components/welcome/primitives';
+import { passwordStrength } from '@/lib/password-strength';
+import { AUTH_FONT_VARIABLES } from './auth-fonts';
+import { BOTTOM_LINKS, STAGE_COPY, TRUST_COPY } from './auth-content';
+import { GoogleMark, MicrosoftMark } from './brand-marks';
+import { FeatureTiles } from './feature-tiles';
 
+export type AuthMode = 'login' | 'register';
+
+function ModeSwitch({ mode }: { mode: AuthMode }) {
+  return (
+    <nav className="au-switch" aria-label="Account">
+      <Link
+        href="/register"
+        className={mode === 'register' ? 'is-active' : undefined}
+        aria-current={mode === 'register' ? 'page' : undefined}
+      >
+        Create Account
+      </Link>
+      <Link
+        href="/login"
+        className={mode === 'login' ? 'is-active' : undefined}
+        aria-current={mode === 'login' ? 'page' : undefined}
+      >
+        Sign In
+      </Link>
+    </nav>
+  );
+}
+
+/**
+ * Shared layout for the sign-in, signup and password pages: page chrome, the
+ * feature playground on the left and the form panel on the right.
+ * `mode` shows the Create Account / Sign In switcher.
+ */
 export function AuthShell({
   title,
   description,
+  eyebrow,
+  mode,
   children,
 }: {
   title: string;
-  description: string;
+  description: ReactNode;
+  eyebrow?: string;
+  mode?: AuthMode;
   children: ReactNode;
 }) {
   return (
-    <div id="delayance-auth-page">
-      <main className="auth-shell">
-        <section className="showcase" aria-label="Delayance document workspace preview">
-          <div className="mockup-stage" aria-hidden="true">
-            <div className="sheet one" />
-            <div className="sheet two" />
-            <div className="editor">
-              <div className="windowbar">
-                <span className="dot red" />
-                <span className="dot yellow" />
-                <span className="dot green" />
+    <div id="delayance-auth-page" className={AUTH_FONT_VARIABLES}>
+      <header className="au-topbar">
+        <nav className="au-pill au-back" aria-label="Site">
+          <Link href="/welcome" className="au-back-link">
+            <Icon name="arrowLeft" size={12} />
+            Back
+          </Link>
+          <span className="au-pill-divider" aria-hidden="true" />
+          <Link href="/welcome" className="au-wordmark">
+            Delayance
+          </Link>
+        </nav>
+        <p className="au-pill au-trust">
+          <Icon name="lock" size={12} />
+          {TRUST_COPY.topBadge}
+        </p>
+      </header>
+
+      <main className="au-main">
+        <div className="au-card">
+          <section className="au-stage" aria-labelledby="au-stage-heading">
+            <span className="au-glow au-glow--top" aria-hidden="true" />
+            <span className="au-glow au-glow--bottom" aria-hidden="true" />
+            <span className="au-grid" aria-hidden="true" />
+            <div className="au-stage-copy">
+              <p className="au-eyebrow">
+                <span aria-hidden="true" className="au-eyebrow-dot" />
+                {STAGE_COPY.eyebrow}
+              </p>
+              <h2 id="au-stage-heading">
+                {STAGE_COPY.heading[0]}
+                <br />
+                {STAGE_COPY.heading[1]}
+              </h2>
+              <p>{STAGE_COPY.body}</p>
+            </div>
+            <FeatureTiles />
+          </section>
+
+          <section className="au-panel" data-mode={mode}>
+            <div className="au-panel-head">
+              <Link href="/welcome" className="au-logo" aria-label="Delayance home">
+                <LogoMark size={28} />
+                <span>Delayance</span>
+              </Link>
+              {mode && <ModeSwitch mode={mode} />}
+            </div>
+
+            <div className="au-panel-body">
+              <div className="au-intro">
+                {eyebrow && <p className="au-step">{eyebrow}</p>}
+                <h1>{title}</h1>
+                <div className="au-lede">{description}</div>
               </div>
-              <aside className="sidebar">
-                {['Documents', 'Search', 'Starred', 'Shared', 'Templates'].map((label, index) => (
-                  <div className={`side-item${index === 0 ? ' active' : ''}`} key={label}>
-                    <span className="side-icon" />
-                    {label}
-                  </div>
-                ))}
-                <div className="side-spacer" />
-                <div className="side-item">
-                  <span className="side-icon" />
-                  Trash
-                </div>
-              </aside>
-              <article className="document">
-                <div className="doc-search" />
-                <h3>Project Plan</h3>
-                {['w1', 'w2', 'w3', 'w4', 'w5', 'w1', 'w6'].map((width, index) => (
-                  <div className={`line ${width}`} key={index} />
-                ))}
-                <span className="cursor" />
-                <div className="toolbar">
-                  <span>B</span>
-                  <span>
-                    <em>I</em>
-                  </span>
-                  <span>
-                    <u>U</u>
-                  </span>
-                  <span>↗</span>
-                  <span>•≡</span>
-                </div>
-              </article>
-              <aside className="outline">
-                <div className="outline-tabs">
-                  <span>Outline</span>
-                  <span>Comments</span>
-                </div>
-                {['Introduction', 'Goals', 'Strategy', 'Timeline', 'Next Steps'].map(
-                  (label, index) => (
-                    <div className={`outline-item${index === 2 ? ' active' : ''}`} key={label}>
-                      {index + 1}. {label}
-                    </div>
-                  ),
-                )}
-              </aside>
+              {children}
             </div>
-            <div className="floating-card">
-              <div className="file-icon">▤</div>
-              <div className="small-lines">
-                <i />
-                <i />
-              </div>
-            </div>
-            <div className="pointer" />
-          </div>
-          <div className="showcase-copy">
-            <h2>Document Workspace</h2>
-            <p>Draft, structure, and refine your documents in one focused workspace.</p>
-            <div className="carousel" aria-hidden="true">
-              <span className="active" />
-              <span />
-              <span />
-            </div>
-          </div>
-        </section>
-        <section className="signin">
-          <div className="signin-inner">
-            <div className="brand">
-              <Image
-                className="brand-logo-image"
-                src="/delayance-logo.png"
-                alt=""
-                width={42}
-                height={42}
-              />
-              <span className="brand-name">Delayance</span>
-            </div>
-            <div className="intro">
-              <h1>{title}</h1>
-              <p>{description}</p>
-            </div>
-            {children}
-          </div>
-        </section>
+
+            <footer className="au-panel-foot">
+              <span className="au-panel-note">
+                <Icon name="shieldCheck" size={13} />
+                {TRUST_COPY.panelNote}
+              </span>
+              <span className="au-panel-mono">
+                {TRUST_COPY.panelMono[0]}
+                <span aria-hidden="true"> • </span>
+                <span className="au-accent">{TRUST_COPY.panelMono[1]}</span>
+              </span>
+            </footer>
+          </section>
+        </div>
       </main>
+
+      <footer className="au-bottombar">
+        <p className="au-pill au-pill--soft">
+          <span aria-hidden="true" className="au-eyebrow-dot" />
+          {TRUST_COPY.bottomBadge}
+        </p>
+        <nav className="au-pill au-pill--soft au-bottom-links" aria-label="Help">
+          {BOTTOM_LINKS.map((link, index) => (
+            <span key={link.href}>
+              {index > 0 && (
+                <span aria-hidden="true" className="au-bottom-sep">
+                  •
+                </span>
+              )}
+              <Link href={link.href}>{link.label}</Link>
+            </span>
+          ))}
+        </nav>
+      </footer>
     </div>
   );
 }
@@ -120,6 +153,10 @@ export function AuthField({
   onChange,
   autoComplete,
   placeholder,
+  icon,
+  labelAction,
+  trailing,
+  children,
 }: {
   label: string;
   id: string;
@@ -128,20 +165,140 @@ export function AuthField({
   onChange: (value: string) => void;
   autoComplete?: string;
   placeholder?: string;
+  icon?: IconName;
+  labelAction?: ReactNode;
+  trailing?: ReactNode;
+  children?: ReactNode;
 }) {
   return (
-    <div className="field">
-      <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        name={id}
-        type={type}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        autoComplete={autoComplete}
-        placeholder={placeholder}
-        required
-      />
+    <div className="au-field">
+      <div className="au-field-label">
+        <label htmlFor={id}>{label}</label>
+        {labelAction}
+      </div>
+      <div className={`au-input${icon ? ' has-icon' : ''}${trailing ? ' has-trailing' : ''}`}>
+        {icon && <Icon name={icon} size={15} className="au-input-icon" />}
+        <input
+          id={id}
+          name={id}
+          type={type}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          autoComplete={autoComplete}
+          placeholder={placeholder}
+          required
+        />
+        {trailing}
+      </div>
+      {children}
     </div>
+  );
+}
+
+export function PasswordField({
+  showStrength = false,
+  ...props
+}: Omit<Parameters<typeof AuthField>[0], 'type' | 'trailing' | 'icon'> & {
+  showStrength?: boolean;
+}) {
+  const [visible, setVisible] = useState(false);
+  const strength = passwordStrength(props.value);
+  return (
+    <AuthField
+      {...props}
+      type={visible ? 'text' : 'password'}
+      icon="lock"
+      trailing={
+        <button
+          type="button"
+          className="au-reveal"
+          onClick={() => setVisible((current) => !current)}
+          aria-label={visible ? 'Hide password' : 'Show password'}
+          aria-pressed={visible}
+        >
+          <Icon name={visible ? 'eyeOff' : 'eye'} size={17} strokeWidth={1.8} />
+        </button>
+      }
+    >
+      {showStrength && props.value && (
+        <div className="au-strength" data-level={strength.level}>
+          {[1, 2, 3, 4].map((bar) => (
+            <span key={bar} className="au-strength-bar" />
+          ))}
+          <span className="au-strength-label" aria-live="polite">
+            {strength.label}
+          </span>
+        </div>
+      )}
+    </AuthField>
+  );
+}
+
+/**
+ * Google and Microsoft sign-in buttons. Single sign-on is not built yet
+ * (docs/REMAINING_WORK.md), so they only explain that and point to email.
+ */
+export function SsoButtons() {
+  const [notice, setNotice] = useState('');
+  const noticeId = useId();
+  const providers = [
+    { name: 'Google', mark: <GoogleMark /> },
+    { name: 'Microsoft', mark: <MicrosoftMark /> },
+  ];
+  return (
+    <div className="au-sso">
+      <div className="au-sso-buttons">
+        {providers.map((provider) => (
+          <button
+            key={provider.name}
+            type="button"
+            className="au-sso-button"
+            aria-describedby={notice ? noticeId : undefined}
+            onClick={() =>
+              setNotice(`${provider.name} sign-in isn’t available yet. Use your work email below.`)
+            }
+          >
+            {provider.mark}
+            {provider.name}
+          </button>
+        ))}
+      </div>
+      {notice && (
+        <p id={noticeId} className="au-sso-notice" role="status">
+          {notice}
+        </p>
+      )}
+      <p className="au-divider">
+        <span>Or work email</span>
+      </p>
+    </div>
+  );
+}
+
+export function AuthSubmit({
+  children,
+  busy,
+  busyLabel,
+}: {
+  children: string;
+  busy: boolean;
+  busyLabel: string;
+}) {
+  return (
+    <button className="au-submit" type="submit" disabled={busy}>
+      {busy ? busyLabel : children}
+      {!busy && <Icon name="arrowRight" size={13} strokeWidth={2.4} />}
+    </button>
+  );
+}
+
+export function AuthMessage({ children, tone }: { children: ReactNode; tone: 'error' | 'info' }) {
+  return (
+    <p
+      className={`auth-message auth-message--${tone}`}
+      role={tone === 'error' ? 'alert' : 'status'}
+    >
+      {children}
+    </p>
   );
 }

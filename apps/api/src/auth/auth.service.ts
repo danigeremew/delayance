@@ -13,6 +13,7 @@ import { AppConfigService } from '../config/app-config.service';
 import { DatabaseService } from '../database/database.service';
 import { RedisService } from '../redis/redis.service';
 import { auditEvents, sessions, users } from '../database/schema';
+import type { RegisterInput } from '@delayance/validation';
 import { hashPassword, verifyPassword } from './password';
 
 export interface AuthUser {
@@ -90,12 +91,7 @@ export class AuthService {
     if (!user || !valid) throw new UnauthorizedException('Invalid email or password');
     return this.startSession(user);
   }
-  async register(input: {
-    email: string;
-    firstName: string;
-    lastName: string;
-    password: string;
-  }): Promise<AuthTokens> {
+  async register(input: RegisterInput): Promise<AuthTokens> {
     const email = input.email.trim().toLowerCase();
     if (await this.findUser(email))
       throw new ConflictException('An account with this email already exists');
@@ -104,7 +100,7 @@ export class AuthService {
       .insert(users)
       .values({
         email,
-        name: `${input.firstName.trim()} ${input.lastName.trim()}`.trim(),
+        name: input.name.trim(),
         passwordHash,
       })
       .onConflictDoNothing()

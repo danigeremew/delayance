@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test';
 const API = process.env.PLAYWRIGHT_API_URL ?? 'http://localhost:48722';
 
 test.describe('Dedicated authentication pages', () => {
-  test('opens login from the root when there is no session', async ({ page }) => {
+  test('opens the public landing page from the root when there is no session', async ({ page }) => {
     await page.route(`${API}/auth/me`, (route) =>
       route.fulfill({ status: 401, contentType: 'application/json', body: '{}' }),
     );
@@ -11,9 +11,11 @@ test.describe('Dedicated authentication pages', () => {
       route.fulfill({ status: 401, contentType: 'application/json', body: '{}' }),
     );
     await page.goto('/');
-    await expect(page).toHaveURL(/\/login$/, { timeout: 15_000 });
-    await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
-    await expect(page.getByText('AI document workspace')).toHaveCount(0);
+    await expect(page).toHaveURL(/\/welcome$/, { timeout: 15_000 });
+    await expect(page.getByRole('heading', { level: 1, name: /serious documents/i })).toBeVisible();
+    await page.getByRole('link', { name: 'Sign in' }).click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole('heading', { name: 'Welcome Back' })).toBeVisible();
   });
   test('opens projects from the root after refreshing a valid session', async ({ page }) => {
     const user = {
@@ -103,24 +105,28 @@ test.describe('Dedicated authentication pages', () => {
       });
     });
     await page.goto('/login');
-    await expect(page.getByRole('heading', { name: 'Document Workspace' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
-    await page.getByRole('textbox', { name: 'Email' }).fill('writer@example.test');
+    await expect(page.getByRole('heading', { name: /Everything you need/ })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1, name: 'Welcome Back' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Sign In', exact: true })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    await page.getByRole('textbox', { name: 'Work Email' }).fill('writer@example.test');
     await page.getByRole('textbox', { name: 'Password' }).fill('Example-1234!');
-    await page.getByRole('button', { name: 'Sign In' }).click();
+    await page.getByRole('button', { name: 'Sign In to Workspace' }).click();
     await expect(page.locator('.auth-message[role=alert]')).toHaveText('Invalid email or password');
     expect(submitted).toBe(true);
   });
-  test('validates signup confirmation and posts the complete account form', async ({ page }) => {
+  test('validates the signup form and posts the full name, email and password', async ({
+    page,
+  }) => {
     let submitted = false;
     await page.route(`${API}/auth/register`, async (route) => {
       const body = route.request().postDataJSON() as Record<string, string>;
       expect(body).toEqual({
+        name: 'Ava Writer',
         email: 'writer@example.test',
-        firstName: 'Ava',
-        lastName: 'Writer',
         password: 'Example-1234!',
-        confirmPassword: 'Example-1234!',
       });
       submitted = true;
       await route.fulfill({
@@ -130,19 +136,76 @@ test.describe('Dedicated authentication pages', () => {
       });
     });
     await page.goto('/register');
-    await expect(page.getByRole('heading', { name: 'Document Workspace' })).toBeVisible();
-    await page.getByRole('textbox', { name: 'First name' }).fill('Ava');
-    await page.getByRole('textbox', { name: 'Last name' }).fill('Writer');
-    await page.getByRole('textbox', { name: 'Email' }).fill('writer@example.test');
-    await page.getByRole('textbox', { name: 'Password', exact: true }).fill('Example-1234!');
-    await page.getByRole('textbox', { name: 'Confirm password' }).fill('different');
-    await page.getByRole('button', { name: 'Create account' }).click();
-    await expect(page.locator('.auth-message[role=alert]')).toHaveText('Passwords do not match');
+    await expect(
+      page.getByRole('heading', { level: 1, name: 'Create your account' }),
+    ).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Create Account' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    await page.getByRole('textbox', { name: 'Full Name' }).fill('  Ava Writer ');
+    await page.getByRole('textbox', { name: 'Work Email' }).fill('writer@example.test');
+    const password = page.getByRole('textbox', { name: 'Set Password' });
+    await password.fill('short');
+    await expect(page.locator('.au-strength-label')).toHaveText('Too short');
+    await page.getByRole('button', { name: 'Create Account' }).click();
+    await expect(page.locator('.auth-message[role=alert]')).toHaveText(
+      'Use at least 8 characters for your password',
+    );
     expect(submitted).toBe(false);
-    await page.getByRole('textbox', { name: 'Confirm password' }).fill('Example-1234!');
-    await page.getByRole('button', { name: 'Create account' }).click();
+    await password.fill('Example-1234!');
+    await expect(page.locator('.au-strength-label')).toHaveText('Strong');
+    await page.getByRole('button', { name: 'Show password' }).click();
+    await expect(password).toHaveAttribute('type', 'text');
+    await page.getByRole('button', { name: 'Hide password' }).click();
+    await expect(password).toHaveAttribute('type', 'password');
+    await page.getByRole('button', { name: 'Create Account' }).click();
     await expect(page.locator('.auth-message[role=alert]')).toContainText('already exists');
     expect(submitted).toBe(true);
+  });
+  test('explains that single sign-on is not available yet without sending anything', async ({
+    page,
+  }) => {
+    const authRequests: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().startsWith(`${API}/auth/`) && request.method() === 'POST')
+        authRequests.push(request.url());
+    });
+    await page.goto('/login');
+    await page.getByRole('button', { name: 'Google' }).click();
+    await expect(page.getByRole('status')).toHaveText(
+      'Google sign-in isn’t available yet. Use your work email below.',
+    );
+    await page.getByRole('button', { name: 'Microsoft' }).click();
+    await expect(page.getByRole('status')).toContainText('Microsoft sign-in isn’t available yet');
+    await expect(page).toHaveURL(/\/login$/);
+    expect(authRequests).toEqual([]);
+  });
+  test('switches between sign in and create account, and re-stacks the feature tiles', async ({
+    page,
+  }) => {
+    await page.goto('/login');
+    await page.getByRole('link', { name: 'Create Account' }).click();
+    await expect(page).toHaveURL(/\/register$/);
+    await page.getByRole('link', { name: 'Sign In', exact: true }).click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole('link', { name: 'Forgot password?' })).toHaveAttribute(
+      'href',
+      '/forgot-password',
+    );
+
+    const tile = page.locator('.au-tile', { hasText: 'Citations' });
+    const before = await tile.boundingBox();
+    expect(before).not.toBeNull();
+    await page.mouse.move(before!.x + before!.width / 2, before!.y + before!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(before!.x - 120, before!.y - 60, { steps: 8 });
+    await page.mouse.up();
+    await expect.poll(async () => (await tile.boundingBox())?.x ?? 0).toBeLessThan(before!.x - 40);
+    await page.getByRole('button', { name: 'Re-stack' }).click();
+    await expect
+      .poll(async () => Math.round((await tile.boundingBox())?.x ?? 0))
+      .toBe(Math.round(before!.x));
   });
   test('requests recovery and submits a fragment token from the reset page', async ({ page }) => {
     await page.route(`${API}/auth/forgot-password`, async (route) => {
@@ -166,7 +229,7 @@ test.describe('Dedicated authentication pages', () => {
       });
     });
     await page.goto('/forgot-password');
-    await page.getByRole('textbox', { name: 'Email' }).fill('writer@example.test');
+    await page.getByRole('textbox', { name: 'Work Email' }).fill('writer@example.test');
     await page.getByRole('button', { name: 'Send reset link' }).click();
     await expect(page.getByRole('status')).toContainText('If an account exists');
     await page.goto('/reset-password#token=test-token');
@@ -194,15 +257,20 @@ test.describe('Dedicated authentication pages', () => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
     });
     await page.goto('/login');
-    await page.getByRole('textbox', { name: 'Email' }).fill('writer@example.test');
+    await page.getByRole('textbox', { name: 'Work Email' }).fill('writer@example.test');
     await page.getByRole('textbox', { name: 'Password' }).fill('Example-1234!');
-    await page.getByRole('button', { name: 'Sign In' }).click();
+    await page.getByRole('button', { name: 'Sign In to Workspace' }).click();
     await expect(page).toHaveURL(/\/projects/);
   });
   test('keeps the form usable on a narrow viewport', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 667 });
     await page.goto('/login');
-    await expect(page.getByRole('button', { name: 'Sign In' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Document Workspace' })).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Sign In to Workspace' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Work Email' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Everything you need/ })).toBeHidden();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
   });
 });

@@ -1,36 +1,43 @@
 'use client';
-import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
-import { AuthField, AuthShell } from '@/components/auth/auth-shell';
+import {
+  AuthField,
+  AuthMessage,
+  AuthShell,
+  AuthSubmit,
+  PasswordField,
+  SsoButtons,
+} from '@/components/auth/auth-shell';
 import { submitAuth, type AuthResult } from '@/lib/auth-forms';
 import { useAuth } from '@/lib/auth-context';
+import { MIN_PASSWORD_LENGTH } from '@/lib/password-strength';
 
 export default function RegisterPage() {
   const router = useRouter();
   const { setAuthSession } = useAuth();
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [firstName, setFirstName] = useState('');
-  const [lastName, setLastName] = useState('');
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
-    if (password !== confirmPassword) {
-      setError('Passwords do not match');
+    if (!name.trim()) {
+      setError('Enter your full name');
+      return;
+    }
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setError(`Use at least ${MIN_PASSWORD_LENGTH} characters for your password`);
       return;
     }
     setLoading(true);
     try {
       const result = await submitAuth<AuthResult>('/auth/register', {
+        name: name.trim(),
         email,
-        firstName,
-        lastName,
         password,
-        confirmPassword,
       });
       setAuthSession(result.accessToken, result.user);
       router.replace('/projects');
@@ -42,64 +49,44 @@ export default function RegisterPage() {
   }
   return (
     <AuthShell
+      mode="register"
       title="Create your account"
-      description="Set up your Delayance workspace and start writing."
+      description="Start organizing documents, data, and notes in seconds."
     >
-      <form onSubmit={submit}>
-        <div className="registration-fields">
-          <AuthField
-            id="firstName"
-            label="First name"
-            value={firstName}
-            onChange={setFirstName}
-            autoComplete="given-name"
-          />
-          <AuthField
-            id="lastName"
-            label="Last name"
-            value={lastName}
-            onChange={setLastName}
-            autoComplete="family-name"
-          />
-          <div className="full">
-            <AuthField
-              id="email"
-              label="Email"
-              type="email"
-              value={email}
-              onChange={setEmail}
-              autoComplete="email"
-              placeholder="you@yourdomain.com"
-            />
-          </div>
-          <AuthField
-            id="password"
-            label="Password"
-            type="password"
-            value={password}
-            onChange={setPassword}
-            autoComplete="new-password"
-          />
-          <AuthField
-            id="confirmPassword"
-            label="Confirm password"
-            type="password"
-            value={confirmPassword}
-            onChange={setConfirmPassword}
-            autoComplete="new-password"
-          />
-        </div>
-        {error && (
-          <p className="auth-message" role="alert">
-            {error}
-          </p>
-        )}
-        <button className="primary-btn" type="submit" disabled={loading}>
-          {loading ? 'Creating account…' : 'Create account'}
-        </button>
-        <p className="signup">
-          Already registered? <Link href="/login">Sign in</Link>
-        </p>
+      <SsoButtons />
+      <form className="au-form" onSubmit={submit}>
+        <AuthField
+          id="name"
+          label="Full Name"
+          icon="contact"
+          value={name}
+          onChange={setName}
+          autoComplete="name"
+          placeholder="Ava Writer"
+        />
+        <AuthField
+          id="email"
+          label="Work Email"
+          type="email"
+          icon="mail"
+          value={email}
+          onChange={setEmail}
+          autoComplete="email"
+          placeholder="you@company.com"
+        />
+        <PasswordField
+          id="password"
+          label="Set Password"
+          value={password}
+          onChange={setPassword}
+          autoComplete="new-password"
+          placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+          showStrength
+        />
+        {error && <AuthMessage tone="error">{error}</AuthMessage>}
+        <AuthSubmit busy={loading} busyLabel="Creating account…">
+          Create Account
+        </AuthSubmit>
       </form>
     </AuthShell>
   );

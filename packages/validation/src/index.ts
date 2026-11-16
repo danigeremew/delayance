@@ -228,18 +228,36 @@ const password = z.string().min(8).max(256);
 export const localPasswordSchema = z.object({ email, password }).strict();
 
 export const loginSchema = z.object({ email, password: z.string().min(1).max(256) });
+const namePart = z.string().trim().min(1).max(100);
+/**
+ * Registration takes a single display `name`. The older `firstName` + `lastName`
+ * pair is still accepted for existing clients and is joined into `name`.
+ * `confirmPassword` is optional; when it is sent it must match `password`.
+ */
 export const registerSchema = z
   .object({
     email,
-    firstName: z.string().trim().min(1).max(100),
-    lastName: z.string().trim().min(1).max(100),
+    name: z.string().trim().min(1).max(200).optional(),
+    firstName: namePart.optional(),
+    lastName: namePart.optional(),
     password,
-    confirmPassword: z.string(),
+    confirmPassword: z.string().optional(),
   })
-  .refine((value) => value.password === value.confirmPassword, {
-    message: 'Passwords do not match',
-    path: ['confirmPassword'],
-  });
+  .refine(
+    (value) =>
+      value.name !== undefined || (value.firstName !== undefined && value.lastName !== undefined),
+    { message: 'Enter your full name', path: ['name'] },
+  )
+  .refine(
+    (value) => value.confirmPassword === undefined || value.password === value.confirmPassword,
+    { message: 'Passwords do not match', path: ['confirmPassword'] },
+  )
+  .transform((value) => ({
+    email: value.email,
+    name: value.name ?? `${value.firstName} ${value.lastName}`,
+    password: value.password,
+  }));
+export type RegisterInput = z.output<typeof registerSchema>;
 export const forgotPasswordSchema = z.object({ email });
 export const resetPasswordSchema = z
   .object({

@@ -96,8 +96,7 @@ describe('Local email/password authentication', () => {
     const { auth, session } = setup();
     const input = {
       email: 'writer@example.test',
-      firstName: 'Test',
-      lastName: 'Writer',
+      name: 'Test Writer',
       password: 'Example-password!',
     };
     const first = await auth.register(input);
@@ -128,8 +127,7 @@ describe('Local email/password authentication', () => {
     const { auth, user, session } = setup();
     const result = await auth.register({
       email: 'Writer@Example.test',
-      firstName: 'Test',
-      lastName: 'Writer',
+      name: 'Test Writer',
       password: 'Example-password!',
     });
     expect(result.user).toEqual({ id: userId, email: 'writer@example.test', name: 'Test Writer' });
@@ -145,8 +143,7 @@ describe('Local email/password authentication', () => {
     const { auth, update } = setup();
     const first = await auth.register({
       email: 'writer@example.test',
-      firstName: 'Test',
-      lastName: 'Writer',
+      name: 'Test Writer',
       password: 'Example-password!',
     });
     const second = await auth.refresh(first.refreshToken);
@@ -168,8 +165,7 @@ describe('Local email/password authentication', () => {
     await expect(
       auth.register({
         email: 'writer@example.test',
-        firstName: 'Other',
-        lastName: 'Writer',
+        name: 'Other Writer',
         password: 'Example-password!',
       }),
     ).rejects.toThrow('already exists');
@@ -183,8 +179,7 @@ describe('Local email/password authentication', () => {
     expect(sessionFind).not.toHaveBeenCalled();
     const result = await auth.register({
       email: 'writer@example.test',
-      firstName: 'Test',
-      lastName: 'Writer',
+      name: 'Test Writer',
       password: 'Example-password!',
     });
     const [header, payload, signature] = result.accessToken.split('.');
@@ -203,8 +198,7 @@ describe('Local email/password authentication', () => {
     const { auth, user } = setup(null, { getdel });
     const original = await auth.register({
       email: 'writer@example.test',
-      firstName: 'Test',
-      lastName: 'Writer',
+      name: 'Test Writer',
       password: 'Old-password!',
     });
     await auth.resetPassword({ token: 'a'.repeat(43), password: 'New-password!' });

@@ -9,7 +9,7 @@ export default function HomePage() {
   const { isAuthenticated, loading } = useAuth();
 
   useEffect(() => {
-    if (!loading) router.replace(isAuthenticated ? '/projects' : '/login');
+    if (!loading) router.replace(isAuthenticated ? '/projects' : '/welcome');
   }, [isAuthenticated, loading, router]);
 
   return null;

@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import { useState, type FormEvent } from 'react';
-import { AuthField, AuthShell } from '@/components/auth/auth-shell';
+import { AuthField, AuthMessage, AuthShell, AuthSubmit } from '@/components/auth/auth-shell';
 import { submitAuth } from '@/lib/auth-forms';
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState('');
@@ -24,25 +24,22 @@ export default function ForgotPasswordPage() {
       title="Reset your password"
       description="Enter your email and we’ll send you a reset link."
     >
-      <form onSubmit={submit}>
+      <form className="au-form" onSubmit={submit}>
         <AuthField
           id="email"
-          label="Email"
+          label="Work Email"
           type="email"
+          icon="mail"
           value={email}
           onChange={setEmail}
           autoComplete="email"
-          placeholder="you@yourdomain.com"
+          placeholder="you@company.com"
         />
-        {status && (
-          <p className="auth-message" role="status">
-            {status}
-          </p>
-        )}
-        <button className="primary-btn" type="submit" disabled={loading}>
-          {loading ? 'Sending…' : 'Send reset link'}
-        </button>
-        <p className="signup">
+        {status && <AuthMessage tone="info">{status}</AuthMessage>}
+        <AuthSubmit busy={loading} busyLabel="Sending…">
+          Send reset link
+        </AuthSubmit>
+        <p className="au-alt">
           <Link href="/login">Back to sign in</Link>
         </p>
       </form>

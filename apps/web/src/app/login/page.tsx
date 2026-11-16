@@ -2,7 +2,14 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
-import { AuthField, AuthShell } from '@/components/auth/auth-shell';
+import {
+  AuthField,
+  AuthMessage,
+  AuthShell,
+  AuthSubmit,
+  PasswordField,
+  SsoButtons,
+} from '@/components/auth/auth-shell';
 import { submitAuth, type AuthResult } from '@/lib/auth-forms';
 import { useAuth } from '@/lib/auth-context';
 
@@ -29,42 +36,39 @@ export default function LoginPage() {
   }
   return (
     <AuthShell
-      title="Welcome back"
-      description="Access your documents, notes, and writing workspace."
+      mode="login"
+      title="Welcome Back"
+      description="Log in to your Delayance AI research & document workspace."
     >
-      <form onSubmit={submit}>
+      <SsoButtons />
+      <form className="au-form" onSubmit={submit}>
         <AuthField
           id="email"
-          label="Email"
+          label="Work Email"
           type="email"
+          icon="mail"
           value={email}
           onChange={setEmail}
           autoComplete="email"
-          placeholder="you@yourdomain.com"
+          placeholder="you@company.com"
         />
-        <AuthField
+        <PasswordField
           id="password"
           label="Password"
-          type="password"
           value={password}
           onChange={setPassword}
           autoComplete="current-password"
           placeholder="Enter your password"
+          labelAction={
+            <Link className="au-label-link" href="/forgot-password">
+              Forgot password?
+            </Link>
+          }
         />
-        <Link className="forgot" href="/forgot-password">
-          Forgot password?
-        </Link>
-        {error && (
-          <p className="auth-message" role="alert">
-            {error}
-          </p>
-        )}
-        <button className="primary-btn" type="submit" disabled={loading}>
-          {loading ? 'Signing in…' : 'Sign In'}
-        </button>
-        <p className="signup">
-          New user? <Link href="/register">Create account</Link>
-        </p>
+        {error && <AuthMessage tone="error">{error}</AuthMessage>}
+        <AuthSubmit busy={loading} busyLabel="Signing in…">
+          Sign In to Workspace
+        </AuthSubmit>
       </form>
     </AuthShell>
   );

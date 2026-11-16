@@ -19,6 +19,7 @@ import {
   forgotPasswordSchema,
   resetPasswordSchema,
 } from '@delayance/validation';
+import type { RegisterInput } from '@delayance/validation';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
@@ -42,13 +43,7 @@ export class AuthController {
     @Req() req: Request,
     @Res() res: Response,
     @Body(new ZodValidationPipe(registerSchema))
-    body: {
-      email: string;
-      firstName: string;
-      lastName: string;
-      password: string;
-      confirmPassword: string;
-    },
+    body: RegisterInput,
   ) {
     requireOrigin(req);
     const session = await this.auth.register(body);

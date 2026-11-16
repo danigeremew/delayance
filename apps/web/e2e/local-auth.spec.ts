@@ -17,15 +17,18 @@ test('local registration, login, cookie rotation, tenant permissions and logout 
   let projectId: string | undefined;
   let ownerToken: string | undefined;
   try {
+    const nameless = await api.post('/auth/register', { data: { email, password } });
+    expect(nameless.status()).toBe(400);
     const registered = await api.post('/auth/register', {
-      data: { email, firstName: 'Local', lastName: 'Writer', password, confirmPassword: password },
+      data: { email, name: 'Local Writer', password },
     });
     expect(registered.status()).toBe(201);
     const identity = (await registered.json()) as {
       accessToken: string;
-      user: { id: string; email: string };
+      user: { id: string; email: string; name: string };
     };
     expect(identity.user.email).toBe(email);
+    expect(identity.user.name).toBe('Local Writer');
     expect('passwordHash' in identity.user).toBe(false);
     expect(registered.headers()['set-cookie']?.toLowerCase()).toContain('httponly');
     expect(registered.headers()['set-cookie']?.toLowerCase()).toContain('max-age=86400');

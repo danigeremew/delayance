@@ -4,7 +4,7 @@
 
 - The sole browser editor is an alpha Wordcraft build. DOCX fidelity and pagination require evaluation on representative copies. Its native ribbon supplies editing tools across the shared workspace; unsupported Delayance host commands are rejected; non-DOCX native exports download locally. See [the integration guide](../integrations/wordcraft/README.md).
 
-- Authentication is local email/password login. External identity providers and SSO are not implemented. Accounts previously created through Keycloak need a local password reset; their user IDs and projects are preserved.
+- Authentication is local email/password login. External identity providers and SSO are not implemented; the Google and Microsoft buttons on the sign-in and signup pages only explain this. Email addresses are not verified: signup signs the user in immediately, and the "Check your email" screen (`VerifyEmailScreen`) is built but not routed. Accounts previously created through Keycloak need a local password reset; their user IDs and projects are preserved.
 - Password-recovery mail is unavailable until SMTP is configured.
 
 - No real-time multiplayer editing (collaboration app is a scaffold only).
