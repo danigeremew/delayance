@@ -119,7 +119,7 @@ The document workspace header shows the project name. Owners and editors can cli
 
 ### AI and Wordcraft
 
-The workspace immediately shows a disabled ribbon and page frame matching Wordcraft while the editor starts, then replaces them with its native controls and document. The page frame is a loading placeholder, not a preview of document contents. Authorized DOCX fetching runs in parallel with editor startup; the document is handed over only after the editor is ready. The first load still includes WASM download/compilation and DOCX parsing.
+The workspace immediately shows a disabled ribbon and page frame matching Wordcraft while the editor starts, then replaces them with its native controls and document. The page frame is a loading placeholder, not a preview of document contents. Versioned public editor assets can be reused across opens. Authorized DOCX fetching runs in parallel with editor startup; the document is handed over only after the editor is ready. The first load still includes WASM download/compilation and DOCX parsing.
 
 Wordcraft is the sole browser document editor. Build it with `pnpm wordcraft:build` before opening a document. Its native ribbon spans the Delayance workspace and owns formatting, pagination, comments, and DOCX import/export. Delayance supplies the shared document header and side panels. Rebuild after updating the integration; an older WASM build is rejected with a rebuild message. Collabora discovery and its Docker service are no longer used.
 
@@ -147,6 +147,32 @@ pnpm --filter @delayance/ai-core test
 pnpm --filter @delayance/provider-adapters test
 pnpm test:e2e
 ```
+
+To benchmark Wordcraft locally, run a production-mode web build and start it with
+`pnpm --filter @delayance/web start`. Leave the API port free for the benchmark's disposable
+loopback fixture, then run:
+
+```bash
+WORDCRAFT_BENCHMARK=1 pnpm --filter @delayance/web test:e2e wordcraft-performance.spec.ts --workers=1
+```
+
+The benchmark drives the real UI with trusted pointer and keyboard input, saves the typed text and
+verifies that it reached the intended document. It also fails when any open downloads the WASM more
+than once. The default `pnpm test:e2e` run includes behavioural startup tests (cached reopen,
+data-saving, failed downloads, rapid navigation) in the same file. They need the API port for their
+loopback fixture and skip themselves with a message when the real API is running; stop it to run
+them.
+
+Published Wordcraft releases are pruned by `WORDCRAFT_RELEASE_KEEP` and
+`WORDCRAFT_RELEASE_MIN_AGE_HOURS` (see the
+[release retention notes](../integrations/wordcraft/README.md#release-retention)).
+
+The benchmark defaults to ten fresh Chromium profiles per network profile, with disk caching enabled. Each trial includes
+a cold project open, a cached reopen and a switch to a larger synthetic DOCX. Set
+`WORDCRAFT_BENCHMARK_RUNS` for a quick check or set `WORDCRAFT_BENCHMARK_PROFILE` to `loopback`
+or `20Mbps-80ms` to use one profile. Results contain timings, response statuses and byte
+counts. See [asset delivery](../integrations/wordcraft/README.md#browser-asset-delivery) for the
+release layout and cache policy.
 
 ## Useful commands
 

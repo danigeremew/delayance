@@ -13,7 +13,9 @@ retain LICENSE-MIT, LICENSE-APACHE, NOTICE, and ATTRIBUTION.md when distributing
   supported version (`upstream.json`), and minimal hook patch (`upstream.patch`). Edit these files.
 - `.wordcraft/<revision>-<integration-hash>/source`: generated snapshot with the overlay applied.
   It is ignored and disposable. Do not edit it as source code.
-- `apps/web/public/wordcraft`: packaged browser assets, replaced only after a successful pinned build.
+- `apps/web/public/wordcraft`: the mutable launcher and build manifest, plus complete releases under
+  `releases/<content-hash>`. A successful pinned build adds its release before updating the
+  launcher and retains older releases for already-open tabs.
 
 Rust uses composition rather than class inheritance. Wordcraft does not yet expose every hook
 needed for Delayance's shared chrome and AI previews. The small hook patch is applied only to the
@@ -38,7 +40,7 @@ pnpm dev
 only into a separate snapshot. Snapshot keys include the upstream commit and integration contents.
 The current upstream branch and any uncommitted edits are preserved; local edits are not build
 inputs. Preparation fails clearly on incompatible upstream. Rust compilation uses `--locked`.
-An unsuccessful prepare/build leaves the published editor untouched. `build.json` records its SHA.
+An unsuccessful prepare/build leaves the published editor usable. `build.json` records the upstream SHA and the release ID.
 The default Cargo cache is `.wordcraft/target`; `CARGO_TARGET_DIR` and
 `WORDCRAFT_WASM_BINDGEN` remain supported. Build output and upstream sources are ignored.
 
@@ -76,6 +78,45 @@ verification results together. Pulling upstream alone does not upgrade the runni
 The old `workspace-v1.patch` and `legacy.patch` are retained as historical migration references;
 preparation no longer applies or reverses patches inside the upstream clone.
 
+### Browser asset delivery
+
+The launcher loads its matching JS and WASM from `/wordcraft/assets/<release>/`. The release ID
+hashes the final binding, its generated JS modules, the WASM, icon and encoded variants. The web app streams the prebuilt Brotli,
+gzip or identity variant according to `Accept-Encoding`. Only successful responses for these
+versioned public assets receive `public, max-age=31536000, immutable`. The launcher and build
+manifest use `private, no-cache` so the browser checks for a release change. Preserve the release
+directories alongside the launcher and manifest when carrying a build to another installation.
+
+Packaged Brotli uses quality 11 with a 16 MB window by default
+(`WORDCRAFT_BROTLI_QUALITY`, 0-11). That adds about three minutes to a build and lowers the WASM from
+11.88 MB to 9.56 MB. The decoder cost is unchanged. gzip stays at level 9 as the fallback.
+
+### Release retention
+
+After a successful pinned build has replaced the launcher and manifest, the build prunes
+`releases/`. It always keeps the active release and the newest `WORDCRAFT_RELEASE_KEEP`
+releases (default 3, minimum 1, so the active release plus rollback candidates). It also keeps any
+release published within `WORDCRAFT_RELEASE_MIN_AGE_HOURS` (default 168, 0 disables the age
+window) so tabs opened before a deployment keep working. A release's age is the modification
+time of its directory, refreshed whenever it is published again. Only 64-hex directories under
+`releases/` are removed; nothing is removed if the active payload is missing, if the build or
+publication fails, or if the settings are invalid (they are validated before compilation). Pruning
+runs under the build lock, so concurrent builds cannot prune each other's output. A tab older than
+the retained window receives a 404 for its assets and shows the startup error with Retry, which
+loads the current release. Rolling back means rebuilding the older pin; its payload is reused
+from `releases/` when it is still retained.
+
+Opening a project with existing documents starts the same-origin WASM request as soon as the
+project redirect finds the first document. The launcher takes over the matching in-flight response
+when available and begins its own fetch when needed. Data-saving preferences disable the early
+request. The authorized DOCX fetch still overlaps editor startup. The host loads the document only
+after the ready handshake, then acquires the lock for writers and rechecks the saved version.
+
+A separate static host for `WORDCRAFT_BROWSER_URL` must map `./assets/<release>/` relative to the
+launcher to the matching packaged `releases/<release>/` directory. The raw JS (including the `snippets/` modules), WASM and icon are
+sufficient there, with the usual MIME types. The Delayance web app supplies compression and cache
+policy on its own asset route.
+
 Open a project document to use Wordcraft automatically. Wordcraft retains its native ribbon, pagination, document model, and DOCX importer/exporter. Embedded mode places the ribbon and status bar across Delayance’s workspace and removes the duplicate Wordcraft title bar. Delayance owns the shared document header and side panels. Use copies of representative documents for fidelity checks: upstream describes this release as alpha and documents import/export and layout gaps in `vendor/wordcraft/docs/gaps.md` and `ROADMAP.md`.
 
 ## Data and AI boundaries
@@ -104,7 +145,9 @@ Stored sidebar widths remain unchanged. If both panels leave less than 480 CSS p
 
 The host releases its exact WOPI lock on component cleanup and `pagehide`, using the authorized form-beacon release endpoint with a keepalive fallback. A late lock/refresh response after closing also releases its own lock. Restoring a cached page reacquires the lock and checks the saved version before continuing.
 
-An initial lock conflict opens the saved DOCX in native read-only mode and exposes **Retry editing**, which requests a fresh session and reloads the read-only editor. No other editor’s lock is removed, and all save/version/AI acceptance checks remain in place. Crashes that cannot send a page-exit request rely on the existing lock TTL.
+The host retries an initial lock conflict once after a brief delay so a fast reopen can follow
+a release beacon. A persistent conflict opens the saved DOCX in native read-only mode and exposes
+**Retry editing**, which requests a fresh session and reloads the read-only editor. No other editor’s lock is removed, and all save/version/AI acceptance checks remain in place. Crashes that cannot send a page-exit request rely on the existing lock TTL.
 
 ### Inline AI text previews
 

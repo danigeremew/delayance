@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 import type { WordcraftLayout } from '../src/editor/workspace-layout';
@@ -20,7 +20,16 @@ const user = {
   name: 'Test Writer',
 };
 const candidateAssets = process.env.PLAYWRIGHT_WORDCRAFT_ASSETS_DIR || undefined;
-const built = existsSync(path.resolve(candidateAssets ?? 'public/wordcraft', 'wordcraft_bg.wasm'));
+const assets = path.resolve(candidateAssets ?? 'public/wordcraft');
+const manifestPath = path.join(assets, 'build.json');
+const release: unknown = existsSync(manifestPath)
+  ? JSON.parse(readFileSync(manifestPath, 'utf8')).release
+  : undefined;
+const versionedAssets =
+  typeof release === 'string' && /^[0-9a-f]{64}$/.test(release)
+    ? path.join(assets, 'releases', release)
+    : assets;
+const built = existsSync(path.join(versionedAssets, 'wordcraft_bg.wasm'));
 if (candidateAssets && !built) {
   throw new Error(`Build candidate assets before testing: ${candidateAssets}`);
 }
@@ -33,12 +42,19 @@ test.use({
 test.beforeEach(async ({ page }) => {
   // Exercise a staged upgrade without replacing the editor used by the running app.
   if (candidateAssets) {
-    await page.route('**/wordcraft/*', async (route) => {
-      const name = new URL(route.request().url()).pathname.split('/').pop() ?? '';
-      if (!/^[a-zA-Z0-9_.-]+$/.test(name)) return route.abort();
+    await page.route('**/wordcraft/**', async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const prefix = `/wordcraft/assets/${release}/`;
+      const versioned = pathname.startsWith(prefix);
+      const relative = pathname.slice(versioned ? prefix.length : '/wordcraft/'.length);
+      const parts = relative.split('/');
+      if (!parts.every((segment) => /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(segment)))
+        return route.abort();
+      const file = path.join(versioned ? versionedAssets : assets, ...parts);
+      if (!existsSync(file)) return route.fulfill({ status: 404 });
       await route.fulfill({
-        path: path.resolve(candidateAssets, name),
-        ...(name.endsWith('.wasm') ? { contentType: 'application/wasm' } : {}),
+        path: file,
+        ...(relative.endsWith('.wasm') ? { contentType: 'application/wasm' } : {}),
       });
     });
   }
@@ -48,6 +64,7 @@ async function fixture(
   page: Page,
   permission: 'read' | 'write' = 'write',
   initialLock: string | null = null,
+  releaseDuringContention = false,
 ) {
   await page.addInitScript(() => {
     window.addEventListener('message', (event) => {
@@ -145,6 +162,10 @@ async function fixture(
       if (proposal) proposal.status = 'accepted';
       return json({ ok: true });
     }
+    if (pathname.endsWith('/ai/proposals/proposal/reject')) {
+      if (proposal) proposal.status = 'rejected';
+      return json({});
+    }
     if (pathname.endsWith('/ai/proposals')) return json(proposal ? [proposal] : []);
     if (pathname.endsWith('/office/session')) {
       sessions += 1;
@@ -173,7 +194,10 @@ async function fixture(
         return json({});
       }
       if (operation) {
-        if (lock && incomingLock !== lock) return json({}, 409);
+        if (lock && incomingLock !== lock) {
+          if (releaseDuringContention) lock = null;
+          return json({}, 409);
+        }
         lock = incomingLock ?? null;
         return json({});
       }
@@ -279,13 +303,159 @@ async function command(page: Page, method: string, params: Record<string, unknow
   );
 }
 
-test('provides an actionable fallback when the Wordcraft build is missing', async ({ page }) => {
-  await page.route('**/wordcraft/index.html', (route) =>
-    route.fulfill({ status: 404, body: 'Missing build' }),
-  );
-  await fixture(page);
+test('reports a missing launcher after one navigation and retries with a fresh session', async ({
+  page,
+}) => {
+  let requests = 0;
+  const launcher = '**/wordcraft/index.html*';
+  const missing = (route: import('@playwright/test').Route) => {
+    requests += 1;
+    return route.fulfill({ status: 404, contentType: 'text/html', body: 'Missing build' });
+  };
+  await page.route(launcher, missing);
+  const data = await fixture(page);
   await expect(page.getByRole('alert').filter({ hasText: 'Wordcraft is not built' })).toBeVisible();
-  await expect(page.getByLabel('Document editor')).toHaveCount(0);
+  expect(requests).toBe(1);
+  expect(data.lock()).toBe(null);
+  if (built) {
+    await page.unroute(launcher, missing);
+    await page.getByRole('button', { name: 'Retry opening', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled({
+      timeout: 90000,
+    });
+    expect(data.sessions()).toBe(2);
+  }
+});
+
+test('restoring a page after a failed startup replaces the aborted editor session', async ({
+  page,
+}) => {
+  let requests = 0;
+  let healthy = false;
+  await page.route('**/wordcraft/index.html*', (route) => {
+    requests += 1;
+    if (!healthy)
+      return route.fulfill({ status: 404, contentType: 'text/html', body: 'Missing build' });
+    return route.fulfill({
+      contentType: 'text/html',
+      body: '<canvas id="wordcraft_canvas"></canvas>',
+    });
+  });
+  const data = await fixture(page);
+  await expect(page.getByRole('alert').filter({ hasText: 'Wordcraft is not built' })).toBeVisible();
+  expect(data.sessions()).toBe(1);
+  // Chromium's headless test profile disables the real back/forward cache, so replay its events.
+  const restore = () =>
+    page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+  await restore();
+  await expect.poll(() => data.sessions()).toBe(2);
+  await expect.poll(() => requests).toBe(2);
+  await expect(page.getByRole('alert').filter({ hasText: 'Wordcraft is not built' })).toBeVisible();
+  // A second restore after another failure must also recover instead of staying aborted.
+  await restore();
+  await expect.poll(() => data.sessions()).toBe(3);
+  healthy = true;
+  await page.getByRole('button', { name: 'Retry opening', exact: true }).click();
+  await expect.poll(() => data.sessions()).toBe(4);
+  await expect(page.locator('iframe[title="Wordcraft"]')).toHaveAttribute('src', /delayance=1/);
+  expect(data.lock()).toBe(null);
+});
+
+test('restoring a page that has not failed keeps its session and requests no new one', async ({
+  page,
+}) => {
+  await page.route('**/wordcraft/index.html*', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '<canvas id="wordcraft_canvas"></canvas>' }),
+  );
+  const data = await fixture(page);
+  await expect(page.locator('iframe[title="Wordcraft"]')).toHaveAttribute('src', /delayance=1/);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await page.waitForTimeout(500);
+  expect(data.sessions()).toBe(1);
+});
+
+test('reports an unavailable WASM asset from inside the launcher', async ({ page }) => {
+  test.skip(!built || typeof release !== 'string', 'Requires the versioned launcher.');
+  await page.route('**/wordcraft/**/wordcraft_bg.wasm', (route) => route.fulfill({ status: 404 }));
+  const data = await fixture(page);
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'Wordcraft could not start' }),
+  ).toBeVisible();
+  expect(data.lock()).toBe(null);
+});
+
+test('times out a stalled editor and ignores a late ready message', async ({ page }) => {
+  await page.clock.install();
+  const launcher = '**/wordcraft/index.html*';
+  await page.route(launcher, (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: `<canvas id="wordcraft_canvas"></canvas><script>
+        window.addEventListener('message', (event) => {
+          if (event.data !== 'late ready') return;
+          parent.postMessage(JSON.stringify({
+            MessageId: 'App_LoadingStatus', Values: { Status: 'Frame_Ready', embeddedLayout: 1 }
+          }), location.origin);
+        });
+      </script>`,
+    }),
+  );
+  const data = await fixture(page);
+  const frame = page.locator('iframe[title="Wordcraft"]');
+  await expect(frame).toHaveAttribute('src', /delayance=1/);
+  await expect(page.frameLocator('iframe[title="Wordcraft"]').locator('canvas')).toHaveCount(1);
+  await page.clock.fastForward(90001);
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'Wordcraft has not loaded' }),
+  ).toBeVisible();
+  await frame.evaluate((element: HTMLIFrameElement) =>
+    element.contentWindow?.postMessage('late ready', location.origin),
+  );
+  await expect(page.getByRole('button', { name: 'Retry opening' })).toBeVisible();
+  expect(data.lock()).toBe(null);
+});
+
+test('serves the immutable release with negotiated encodings and a mutable launcher', async ({
+  request,
+}) => {
+  test.skip(
+    !built || !!candidateAssets || typeof release !== 'string',
+    'Requires published versioned assets.',
+  );
+  const launcher = await request.get('/wordcraft/index.html');
+  const manifest = await request.get('/wordcraft/build.json');
+  for (const response of [launcher, manifest]) {
+    expect(response.ok()).toBe(true);
+    expect(response.headers()['cache-control']).toBe('private, no-cache');
+  }
+  const url = `/wordcraft/assets/${release}/wordcraft_bg.wasm`;
+  expect(await launcher.text()).toContain(url.slice('/wordcraft'.length));
+  const raw = readFileSync(path.join(versionedAssets, 'wordcraft_bg.wasm'));
+  const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+  const expected = digest(raw);
+  for (const [accept, encoding] of [
+    ['br, gzip', 'br'],
+    ['br;q=0, gzip', 'gzip'],
+    ['identity', undefined],
+  ] as const) {
+    const response = await request.get(url, { headers: { 'Accept-Encoding': accept } });
+    expect(response.ok()).toBe(true);
+    expect(response.headers()['cache-control']).toBe('public, max-age=31536000, immutable');
+    expect(response.headers()['content-type']).toBe('application/wasm');
+    expect(response.headers()['content-encoding']).toBe(encoding);
+    expect(response.headers().vary).toContain('Accept-Encoding');
+    expect(digest(await response.body())).toBe(expected);
+    await response.dispose();
+  }
+  const missing = await request.get(url.replace(String(release), '0'.repeat(64)));
+  expect(missing.status()).toBe(404);
+  expect(missing.headers()['cache-control']).toBe('no-store');
 });
 
 test('real Wordcraft rejects stale ranges, preserves bold text in DOCX, saves through WOPI, and releases its lock on navigation', async ({
@@ -332,45 +502,54 @@ test('real Wordcraft rejects stale ranges, preserves bold text in DOCX, saves th
   await expect.poll(data.lock).toBe(null);
 });
 
-test('real Wordcraft applies an AI rewrite only after preview and acceptance', async ({ page }) => {
-  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
-  const data = await fixture(page);
-  await expect(page.getByText('Loading Wordcraft…', { exact: true })).toHaveCount(0, {
-    timeout: 90000,
+for (const decision of ['accept', 'reject'] as const) {
+  test(`real Wordcraft handles AI preview and ${decision}`, async ({ page }) => {
+    test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+    const data = await fixture(page);
+    await expect(page.getByText('Loading Wordcraft…', { exact: true })).toHaveCount(0, {
+      timeout: 90000,
+    });
+    expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
+    await page.locator('.dl-ai-composer-pills button').first().click();
+    await page
+      .getByRole('option')
+      .filter({ has: page.locator('.dl-ai-menu-label', { hasText: 'Edit' }) })
+      .click();
+    await page.locator('.dl-ai-composer-input').fill('Rewrite selected text');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(
+      page.getByText('Preview highlighted in the document.', { exact: false }),
+    ).toBeVisible();
+    expect(data.saves()).toBe(0);
+    const saved = await JSZip.loadAsync(data.bytes());
+    expect(await saved.file('word/document.xml')!.async('string')).toContain('Original text');
+    const controls = await page.evaluate(() => window.wordcraftTestLayout?.preview);
+    expect(controls?.id).toBe('proposal');
+    expect((await command(page, 'command', { command: 'edit.undo' })).ok).toBe(false);
+    await page.screenshot({ path: '../../output/playwright/inline-ai-preview.png' });
+    const box = await page.locator('iframe[title="Wordcraft"]').boundingBox();
+    const button = decision === 'accept' ? controls!.accept : controls!.discard;
+    await page.mouse.click(
+      box!.x + button.x + button.width / 2,
+      box!.y + button.y + button.height / 2,
+    );
+    if (decision === 'accept') {
+      await expect(page.getByText('Applied to document', { exact: true })).toBeVisible();
+      expect(data.saves()).toBe(1);
+    } else {
+      await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.preview)).toBeFalsy();
+      expect(data.saves()).toBe(0);
+      expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
+      expect((await command(page, 'selection')).result?.text).toBe('Original text');
+    }
   });
-  expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
-  await page.locator('.dl-ai-composer-pills button').first().click();
-  await page
-    .getByRole('option')
-    .filter({ has: page.locator('.dl-ai-menu-label', { hasText: 'Edit' }) })
-    .click();
-  await page.locator('.dl-ai-composer-input').fill('Rewrite selected text');
-  await page.getByRole('button', { name: 'Send', exact: true }).click();
-  await expect(
-    page.getByText('Preview highlighted in the document.', { exact: false }),
-  ).toBeVisible();
-  expect(data.saves()).toBe(0);
-  const saved = await JSZip.loadAsync(data.bytes());
-  expect(await saved.file('word/document.xml')!.async('string')).toContain('Original text');
-  const controls = await page.evaluate(() => window.wordcraftTestLayout?.preview);
-  expect(controls?.id).toBe('proposal');
-  expect((await command(page, 'command', { command: 'edit.undo' })).ok).toBe(false);
-  await page.screenshot({ path: '../../output/playwright/inline-ai-preview.png' });
-  const box = await page.locator('iframe[title="Wordcraft"]').boundingBox();
-  const accept = controls!.accept;
-  await page.mouse.click(
-    box!.x + accept.x + accept.width / 2,
-    box!.y + accept.y + accept.height / 2,
-  );
-  await expect(page.getByText('Applied to document', { exact: true })).toBeVisible();
-  expect(data.saves()).toBe(1);
-});
+}
 
 test('rejects an outdated editor before acquiring a WOPI lock', async ({ page }) => {
   await page.route('**/wordcraft/index.html*', (route) =>
     route.fulfill({
       contentType: 'text/html',
-      body: `<script>parent.postMessage(JSON.stringify({MessageId:'App_LoadingStatus',Values:{Status:'Frame_Ready'}}),location.origin)</script>`,
+      body: `<canvas id="wordcraft_canvas"></canvas><script>parent.postMessage(JSON.stringify({MessageId:'App_LoadingStatus',Values:{Status:'Frame_Ready'}}),location.origin)</script>`,
     }),
   );
   const data = await fixture(page);
@@ -395,7 +574,7 @@ test('prefetches during editor startup and rechecks the saved version before ope
     )
       initialBytes = await (await request.response())?.body();
   });
-  await page.route('**/wordcraft/wordcraft_bg.wasm', async (route) => {
+  await page.route('**/wordcraft/**/wordcraft_bg.wasm', async (route) => {
     await wasmGate;
     await route.fallback();
   });
@@ -405,6 +584,7 @@ test('prefetches during editor startup and rechecks the saved version before ope
     await expect(page.getByText('Loading Wordcraft…', { exact: true })).toBeVisible();
     const shell = page.getByTestId('editor-loading-shell');
     await expect(shell).toBeVisible();
+    await expect(page.locator('iframe[title="Wordcraft"]')).toHaveAttribute('inert', '');
     await expect(shell.getByRole('button', { name: 'Home', exact: true })).toBeDisabled();
     await expect(shell.getByLabel('Font', { exact: true })).toBeDisabled();
     await expect(shell.locator('.dl-editor-startup-page')).toBeVisible();
@@ -433,6 +613,7 @@ test('prefetches during editor startup and rechecks the saved version before ope
   expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
   expect((await command(page, 'selection')).result?.text).toBe('Latest saved text');
   await expect(page.getByTestId('editor-loading-shell')).toHaveCount(0);
+  await expect(page.locator('iframe[title="Wordcraft"]')).not.toHaveAttribute('inert');
 });
 
 test('keeps the ribbon light when the operating system switches to dark mode', async ({ page }) => {
@@ -640,6 +821,20 @@ test('a failed WOPI save keeps the document available for retry', async ({ page 
   expect(await zip.file('word/document.xml')?.async('string')).toContain(
     'Retained after save failure',
   );
+});
+
+test('becomes writable when a previous editor releases its lock during a fast reopen', async ({
+  page,
+}) => {
+  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+  const data = await fixture(page, 'write', 'closing-editor-lock', true);
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled({
+    timeout: 90000,
+  });
+  await expect(page.getByRole('button', { name: 'Retry editing', exact: true })).toHaveCount(0);
+  expect(data.lock()).not.toBe(null);
+  expect(data.lock()).not.toBe('closing-editor-lock');
+  expect(data.releases()).toBe(0);
 });
 
 test('a locked existing document opens read-only and retries without taking the other editor’s lock', async ({

@@ -11,6 +11,13 @@ import {
   rmSync,
 } from 'node:fs';
 import { resolve, join } from 'node:path';
+import {
+  makeLauncher,
+  publishRelease,
+  readBrotliQuality,
+  readRetention,
+  versionAssets,
+} from './wordcraft-assets.mjs';
 
 const integrationFiles = ['upstream.patch', 'delayance.rs', 'embedded.rs'];
 
@@ -55,6 +62,7 @@ export function prepare({ root, config = readConfig(root), revision = config.rev
   hash.update(resolved);
   for (const name of integrationFiles) hash.update(readFileSync(join(integration, name)));
   hash.update(readFileSync(new URL('./wordcraft-build.mjs', import.meta.url)));
+  hash.update(readFileSync(new URL('./wordcraft-assets.mjs', import.meta.url)));
   const directory = join(cache, `${resolved.slice(0, 12)}-${hash.digest('hex').slice(0, 16)}`);
   const source = join(directory, 'source');
   if (!existsSync(join(directory, 'prepared.json'))) {
@@ -120,6 +128,8 @@ export function build(prepared, { publish = false } = {}) {
   if (publish && prepared.revision !== prepared.config.revision) {
     throw new Error('Only the pinned Wordcraft revision can be published');
   }
+  const retention = readRetention();
+  readBrotliQuality();
   const cache = join(prepared.root, '.wordcraft');
   mkdirSync(cache, { recursive: true });
   const lock = join(cache, 'build.lock');
@@ -134,13 +144,13 @@ export function build(prepared, { publish = false } = {}) {
     throw error;
   }
   try {
-    return buildUnlocked(prepared, { publish });
+    return buildUnlocked(prepared, { publish, retention });
   } finally {
     rmSync(lock, { recursive: true, force: true });
   }
 }
 
-function buildUnlocked(prepared, { publish }) {
+function buildUnlocked(prepared, { publish, retention }) {
   const { root, config, source, directory, revision } = prepared;
   const tool = process.env.WORDCRAFT_WASM_BINDGEN ?? 'wasm-bindgen';
   const version = run(tool, ['--version'], root, { encoding: 'utf8', stdio: 'pipe' }).trim();
@@ -167,6 +177,8 @@ function buildUnlocked(prepared, { publish }) {
       [
         '--target',
         'web',
+        '--remove-name-section',
+        '--remove-producers-section',
         '--out-name',
         'wordcraft',
         '--out-dir',
@@ -175,25 +187,31 @@ function buildUnlocked(prepared, { publish }) {
       ],
       root,
     );
-    const html = readFileSync(join(source, 'apps/wordcraft-web/index.html'), 'utf8')
-      .replace(/<link data-trunk rel="rust"[^>]*>/, '')
-      .replace('../../assets/app-icon/wordcraft.ico', './wordcraft.ico')
-      .replace('data-trunk rel="icon"', 'rel="icon"')
-      .replace(
-        '</body>',
-        '<script type="module">import init from "./wordcraft.js"; init().catch(() => { document.getElementById("wordcraft_loading").textContent = "Wordcraft failed to start. Try a browser with WebGL2."; });</script></body>',
-      );
-    writeFileSync(join(candidate, 'index.html'), html);
     copyFileSync(join(source, 'assets/app-icon/wordcraft.ico'), join(candidate, 'wordcraft.ico'));
-    for (const name of ['LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md']) {
+    const release = versionAssets(candidate);
+    const html = readFileSync(join(source, 'apps/wordcraft-web/index.html'), 'utf8');
+    writeFileSync(join(candidate, 'index.html'), makeLauncher(html, release));
+    const notices = ['LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md'];
+    for (const name of notices) {
       copyFileSync(join(source, name), join(candidate, name));
     }
-    writeFileSync(join(candidate, 'build.json'), JSON.stringify({ revision }) + '\n');
+    writeFileSync(join(candidate, 'build.json'), JSON.stringify({ revision, release }) + '\n');
     const destination = publish
       ? join(root, 'apps/web/public/wordcraft')
       : join(output, 'wordcraft');
     mkdirSync(resolve(destination, '..'), { recursive: true });
-    publishAssets(candidate, destination);
+    if (publish) {
+      const removed = publishRelease(
+        candidate,
+        destination,
+        release,
+        [...notices, 'build.json', 'index.html'],
+        retention,
+      );
+      if (removed.length) console.log(`Removed ${removed.length} expired Wordcraft release(s).`);
+    } else {
+      publishAssets(candidate, destination);
+    }
     console.log(
       `${publish ? 'Published' : 'Candidate built (not published)'} Wordcraft ${revision}: ${destination}`,
     );

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
+import { warmWordcraft } from '@/editor/wordcraft-warmup';
 import { BrandLogo } from '@/components/brand-logo';
 import { ProjectName } from '@/components/project-name';
 import { DocumentsList } from '@/components/document-list';
@@ -27,6 +28,7 @@ export default function ProjectWorkspaceRedirectPage() {
         if (!isMounted) return;
 
         if (docs && docs.length > 0) {
+          warmWordcraft();
           router.replace(`/projects/${projectId}/documents/${docs[0]!.id}`);
         } else {
           setDocs([]);

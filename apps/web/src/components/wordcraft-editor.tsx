@@ -28,6 +28,7 @@ export function WordcraftEditor({
   projectId,
   documentId,
   onAdapter,
+  onRetry,
   onSaveState,
   leftWidth,
   rightWidth,
@@ -44,10 +45,13 @@ export function WordcraftEditor({
   onLockConflict: (conflicted: boolean) => void;
   projectId: string;
   documentId: string;
+  onRetry: () => void;
   onAdapter: (adapter: EditorAdapter | null) => void;
   onSaveState: (state: EditorSaveState) => void;
 }) {
   const [session, setSession] = useState<Session | null>(null);
+  const retryRef = useRef(onRetry);
+  retryRef.current = onRetry;
   const frame = useRef<HTMLIFrameElement>(null);
   const documentLoaded = useRef(false);
   const container = useRef<HTMLDivElement>(null);
@@ -56,7 +60,11 @@ export function WordcraftEditor({
   const sendLayout = useCallback(() => {
     if (!session || !frame.current) return;
     const css = getComputedStyle(document.documentElement);
-    const color = (name: string) => css.getPropertyValue(name).trim();
+    const color = (name: string) => {
+      const value = css.getPropertyValue(name).trim();
+      // Production CSS minifiers shorten colors such as #ffffff to #fff.
+      return value.replace(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i, '#$1$1$2$2$3$3');
+    };
     const parsed = wordcraftHostLayoutSchema.safeParse({
       left: leftWidth,
       right: rightWidth,
@@ -79,6 +87,7 @@ export function WordcraftEditor({
   sendLayoutRef.current = sendLayout;
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [stage, setStage] = useState('Connecting to the document');
 
   useEffect(() => {
     sendLayout();
@@ -97,6 +106,7 @@ export function WordcraftEditor({
 
   useEffect(() => {
     let active = true;
+    const abort = new AbortController();
     setError(null);
     setLoaded(false);
     documentLoaded.current = false;
@@ -107,21 +117,29 @@ export function WordcraftEditor({
     onSaveState('loading');
     void apiFetch<unknown>(`/projects/${projectId}/documents/${documentId}/office/session`, {
       method: 'POST',
+      signal: abort.signal,
       body: JSON.stringify({ editor: 'wordcraft' }),
     })
       .then((value) => {
         if (active) setSession(officeBrowserSessionSchema.parse(value));
       })
       .catch((cause) => {
-        if (active) setError(cause instanceof Error ? cause.message : 'Could not start Wordcraft.');
+        if (active) {
+          setError(cause instanceof Error ? cause.message : 'Could not start Wordcraft.');
+          onSaveState('error');
+        }
       });
     return () => {
       active = false;
+      abort.abort();
     };
   }, [projectId, documentId, onSaveState, onLayout, onError, onLockConflict]);
 
   useEffect(() => {
     if (!session || !frame.current) return;
+    const iframe = frame.current;
+    let startupFailed = false;
+    let geometryReceived = false;
     let active = true;
     let loading = false;
     let saving = false;
@@ -137,10 +155,15 @@ export function WordcraftEditor({
     const contentsUrl = new URL(wopiUrl);
     contentsUrl.pathname += '/contents';
     const report = (cause: unknown) => {
-      if (!active || suspended) return;
+      if (!active || suspended || startupFailed) return;
+      if (!documentLoaded.current || !geometryReceived) {
+        startupFailed = true;
+        abort.abort();
+        releaseLock();
+      }
       const message = cause instanceof Error ? cause.message : 'Wordcraft failed.';
       setError(message);
-      if (documentLoaded.current) onError(message);
+      if (!startupFailed) onError(message);
       onSaveState('error');
     };
     const fetchWopi = async (url: URL, init: RequestInit = {}) => {
@@ -170,13 +193,25 @@ export function WordcraftEditor({
         headers: { 'X-WOPI-Override': operation, 'X-WOPI-Lock': lock },
       });
       hasLock = true;
-      if (!active || suspended) {
+      if (!active || suspended || startupFailed) {
         releaseLock();
         throw new Error('Editor closed.');
       }
     };
-    const adapter = new WordcraftEditorAdapter(frame.current, origin, session.accessToken, () => {
+    const acquireLock = async () => {
+      try {
+        await lockFile('LOCK');
+      } catch (cause) {
+        if (!(cause instanceof EditorLockConflictError)) throw cause;
+        // A fast reload can reach LOCK before the previous iframe's release beacon is handled.
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+        if (!active || suspended || startupFailed) throw new Error('Editor closed.');
+        await lockFile('LOCK');
+      }
+    };
+    const adapter = new WordcraftEditorAdapter(iframe, origin, session.accessToken, () => {
       if (active) {
+        if (geometryReceived) window.clearTimeout(startup);
         documentLoaded.current = true;
         setLoaded(true);
       }
@@ -184,7 +219,7 @@ export function WordcraftEditor({
     const unsubscribe = adapter.subscribe(onSaveState);
     onAdapter(adapter);
     const post = (MessageId: string, Values: Record<string, unknown>) =>
-      frame.current?.contentWindow?.postMessage(JSON.stringify({ MessageId, Values }), origin);
+      iframe.contentWindow?.postMessage(JSON.stringify({ MessageId, Values }), origin);
     const readContents = async () => {
       const file = await fetchWopi(contentsUrl);
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -207,7 +242,7 @@ export function WordcraftEditor({
       version = prepared.version;
       if (writable) {
         try {
-          await lockFile('LOCK');
+          await acquireLock();
         } catch (cause) {
           if (!(cause instanceof EditorLockConflictError)) throw cause;
           writable = false;
@@ -219,7 +254,7 @@ export function WordcraftEditor({
         version = info.Version;
       }
       if (active && !suspended)
-        frame.current?.contentWindow?.postMessage(
+        iframe.contentWindow?.postMessage(
           { MessageId: 'Delayance_LoadDocument', bytes, writable },
           origin,
         );
@@ -260,7 +295,22 @@ export function WordcraftEditor({
       }
     };
     const handler = (event: MessageEvent) => {
-      if (event.origin !== origin || event.source !== frame.current?.contentWindow) return;
+      if (
+        startupFailed ||
+        suspended ||
+        event.origin !== origin ||
+        event.source !== iframe.contentWindow
+      )
+        return;
+      if (
+        !documentLoaded.current &&
+        event.data &&
+        typeof event.data === 'object' &&
+        event.data.MessageId === 'Delayance_StartupError'
+      ) {
+        report(new Error('Wordcraft could not start. Retry or rebuild the editor assets.'));
+        return;
+      }
       adapter.handleMessage(event);
       const file = wordcraftFileSchema.safeParse(event.data);
       if (file.success) {
@@ -286,6 +336,8 @@ export function WordcraftEditor({
         return;
       const geometry = wordcraftLayoutSchema.safeParse(data);
       if (geometry.success) {
+        geometryReceived = true;
+        if (documentLoaded.current) window.clearTimeout(startup);
         setLayout(geometry.data.Values);
         onLayout(geometry.data.Values);
       }
@@ -299,6 +351,7 @@ export function WordcraftEditor({
           );
           return;
         }
+        setStage('Opening the document');
         sendLayoutRef.current();
         void load().catch(report);
       }
@@ -318,6 +371,12 @@ export function WordcraftEditor({
     };
     const show = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
+      if (startupFailed) {
+        // The failed startup aborted this session's requests and released its lock. A restored
+        // page cannot reuse that state, so replace it with a fresh editor and session.
+        retryRef.current();
+        return;
+      }
       suspended = false;
       if (!documentLoaded.current) {
         loading = false;
@@ -348,32 +407,42 @@ export function WordcraftEditor({
       5 * 60 * 1000,
     );
     const startup = window.setTimeout(() => {
-      if (adapter.getSaveState() === 'loading')
+      if (!documentLoaded.current || !geometryReceived)
         report(
           new Error(
             'Wordcraft has not loaded. Run pnpm wordcraft:build, then reopen the document.',
           ),
         );
     }, 90000);
+    const checkLauncher = () => {
+      // Same-origin error pages are inspectable. Cross-origin launchers report through the
+      // validated handshake or startup error message, with the timeout as a fallback.
+      const page = iframe.contentDocument;
+      if (!page || page.URL === 'about:blank') return;
+      const navigation = page.defaultView?.performance.getEntriesByType('navigation')[0] as
+        PerformanceNavigationTiming | undefined;
+      const status = navigation?.responseStatus;
+      if (
+        (status !== undefined && status >= 400) ||
+        (status === undefined && !page.getElementById('wordcraft_canvas'))
+      ) {
+        report(new Error('Wordcraft is not built. Run pnpm wordcraft:build, then retry.'));
+      }
+    };
+    iframe.addEventListener('load', checkLauncher);
     // Register handlers before navigation: the WASM app announces readiness after it starts.
     const url = new URL(session.actionUrl);
     url.searchParams.set('delayance', '1');
     url.searchParams.set('webgl', '1');
-    void fetch(session.actionUrl, { signal: abort.signal })
-      .then((response) => {
-        if (!response.ok)
-          throw new Error('Wordcraft is not built. Run pnpm wordcraft:build, then reopen it.');
-        if (active && frame.current) {
-          void prepare().catch(report);
-          frame.current.src = url.toString();
-        }
-      })
-      .catch(report);
+    setStage('Starting the editor');
+    void prepare().catch(report);
+    iframe.src = url.toString();
     return () => {
       active = false;
       abort.abort();
       window.clearInterval(refresh);
       window.clearTimeout(startup);
+      iframe.removeEventListener('load', checkLauncher);
       window.removeEventListener('message', handler);
       window.removeEventListener('pointerdown', dismissPopups, true);
       window.removeEventListener('pagehide', hide);
@@ -406,19 +475,25 @@ export function WordcraftEditor({
           </clipPath>
         </defs>
       </svg>
-      {error && !loaded ? (
+      {error && (!loaded || !layout) ? (
         <div
           role="alert"
           style={loadingInsets}
           className="pointer-events-auto absolute inset-0 z-30 border-b border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800"
         >
-          {error}
+          <p>{error}</p>
+          <button type="button" className="dl-topbar-btn mt-2" onClick={onRetry}>
+            Retry opening
+          </button>
         </div>
       ) : null}
-      {(!loaded || !layout) && !error ? <EditorLoadingShell insets={loadingInsets} /> : null}
+      {(!loaded || !layout) && !error ? (
+        <EditorLoadingShell insets={loadingInsets} stage={stage} />
+      ) : null}
       <iframe
         ref={frame}
         title="Wordcraft"
+        inert={!loaded || !layout}
         className="pointer-events-auto absolute inset-0 h-full w-full border-0"
         style={{
           colorScheme: 'light',

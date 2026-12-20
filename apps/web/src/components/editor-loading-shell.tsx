@@ -19,7 +19,7 @@ const tabs = [
   'Help',
 ];
 
-export function EditorLoadingShell({ insets }: { insets?: CSSProperties }) {
+export function EditorLoadingShell({ insets, stage }: { insets?: CSSProperties; stage?: string }) {
   const top = typeof insets?.top === 'number' ? insets.top : EDITOR_CHROME_INSETS.top;
   return (
     <div className="dl-editor-startup" data-testid="editor-loading-shell" aria-busy="true">
@@ -123,7 +123,8 @@ export function EditorLoadingShell({ insets }: { insets?: CSSProperties }) {
         <div className="dl-editor-startup-ruler" aria-hidden="true" />
         <div className="dl-editor-startup-page">
           <div role="status" className="dl-editor-startup-status">
-            Loading Wordcraft…
+            <span>Loading Wordcraft…</span>
+            {stage ? <span className="ml-1">{stage}</span> : null}
           </div>
           <div className="dl-editor-startup-lines" aria-hidden="true">
             <i />

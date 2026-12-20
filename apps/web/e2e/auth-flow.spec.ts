@@ -171,7 +171,20 @@ test.describe('Dedicated authentication pages', () => {
       if (request.url().startsWith(`${API}/auth/`) && request.method() === 'POST')
         authRequests.push(request.url());
     });
+    // Page load restores a session with GET /auth/me and, on 401, POST /auth/refresh. That
+    // request can race the click and be mistaken for an SSO request, so make both
+    // deterministic and settle them before asserting that the buttons send nothing.
+    await page.route(`${API}/auth/me`, (route) =>
+      route.fulfill({ status: 401, contentType: 'application/json', body: '{}' }),
+    );
+    await page.route(`${API}/auth/refresh`, (route) =>
+      route.fulfill({ status: 401, contentType: 'application/json', body: '{}' }),
+    );
+    const restored = page.waitForResponse(`${API}/auth/refresh`);
     await page.goto('/login');
+    await restored;
+    expect(authRequests).toEqual([`${API}/auth/refresh`]);
+    authRequests.length = 0;
     await page.getByRole('button', { name: 'Google' }).click();
     await expect(page.getByRole('status')).toHaveText(
       'Google sign-in isn’t available yet. Use your work email below.',

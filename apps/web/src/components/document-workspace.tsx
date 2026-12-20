@@ -271,6 +271,7 @@ export function DocumentWorkspace() {
             key={`${projectId}:${documentId}:${editorGeneration}`}
             projectId={projectId}
             documentId={documentId}
+            onRetry={() => setEditorGeneration((value) => value + 1)}
             onAdapter={setAdapter}
             onSaveState={setSaveState}
             leftWidth={panels.left}
