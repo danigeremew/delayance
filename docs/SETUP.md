@@ -174,6 +174,16 @@ or `20Mbps-80ms` to use one profile. Results contain timings, response statuses 
 counts. See [asset delivery](../integrations/wordcraft/README.md#browser-asset-delivery) for the
 release layout and cache policy.
 
+To measure against the real local API, worker, PostgreSQL and Redis instead of the fixture, start
+all services and run:
+
+```bash
+WORDCRAFT_REAL_BENCHMARK=1 pnpm --filter @delayance/web test:e2e wordcraft-real-api.spec.ts --workers=1
+```
+
+It registers a disposable account, creates synthetic projects and deletes the projects afterwards
+(the account remains in the local database).
+
 ## Useful commands
 
 ```bash

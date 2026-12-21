@@ -65,6 +65,15 @@ async function fixture(
   permission: 'read' | 'write' = 'write',
   initialLock: string | null = null,
   releaseDuringContention = false,
+  // Current servers report the saved version with the contents and lock responses. Without it the
+  // editor must keep working through the metadata request.
+  contract: {
+    versionHeaders?: boolean;
+    savedElsewhereAtLock?: string;
+    savedElsewhereAfterRead?: string;
+    deleted?: Set<string>;
+    otherDocuments?: { id: string; title: string }[];
+  } = {},
 ) {
   await page.addInitScript(() => {
     window.addEventListener('message', (event) => {
@@ -103,8 +112,24 @@ async function fixture(
   let releases = 0;
   let saves = 0;
   let failSave = false;
+  let metadataReads = 0;
+  let contentsReads = 0;
+  const versionHeaders = (): Record<string, string> =>
+    contract.versionHeaders
+      ? {
+          'Access-Control-Expose-Headers': 'X-Delayance-File-Version',
+          'X-Delayance-File-Version': `${version}:${hash()}`,
+        }
+      : {};
   let proposal: Record<string, unknown> | null = null;
   const hash = () => createHash('sha256').update(bytes).digest('hex');
+  const saveElsewhere = async (text: string) => {
+    const other = await JSZip.loadAsync(bytes);
+    const xml = await other.file('word/document.xml')!.async('string');
+    other.file('word/document.xml', xml.replace('Original text', text));
+    bytes = await other.generateAsync({ type: 'nodebuffer' });
+    version += 1;
+  };
   const web = new URL(test.info().project.use.baseURL ?? 'http://localhost:48721').origin;
   await page.route(`${API}/**`, async (route) => {
     const request = route.request();
@@ -168,6 +193,8 @@ async function fixture(
     }
     if (pathname.endsWith('/ai/proposals')) return json(proposal ? [proposal] : []);
     if (pathname.endsWith('/office/session')) {
+      if (contract.deleted?.has(pathname.split('/')[4]!))
+        return json({ message: 'Document not found' }, 404);
       sessions += 1;
       return json({
         actionUrl: `${web}/wordcraft/index.html`,
@@ -199,7 +226,16 @@ async function fixture(
           return json({}, 409);
         }
         lock = incomingLock ?? null;
-        return json({});
+        if (operation === 'LOCK' && contract.savedElsewhereAtLock) {
+          // Another editor's save lands after this editor prefetched and before it locked.
+          await saveElsewhere(contract.savedElsewhereAtLock);
+          contract.savedElsewhereAtLock = undefined;
+        }
+        return route.fulfill({
+          contentType: 'application/json',
+          headers: operation === 'LOCK' ? versionHeaders() : {},
+          body: '{}',
+        });
       }
       if (pathname.endsWith('/contents')) {
         if (request.method() === 'POST') {
@@ -214,8 +250,19 @@ async function fixture(
           saves += 1;
           return json({ version });
         }
-        return route.fulfill({ contentType: 'application/octet-stream', body: bytes });
+        contentsReads += 1;
+        const response = {
+          contentType: 'application/octet-stream',
+          headers: versionHeaders(),
+          body: bytes,
+        };
+        if (contract.savedElsewhereAfterRead) {
+          await saveElsewhere(contract.savedElsewhereAfterRead);
+          contract.savedElsewhereAfterRead = undefined;
+        }
+        return route.fulfill(response);
       }
+      metadataReads += 1;
       return json({ Version: `${version}:${hash()}` });
     }
     if (pathname.endsWith('/ai-settings'))
@@ -231,7 +278,11 @@ async function fixture(
           ? { id: 'chat', title: 'Test chat' }
           : [{ id: 'chat', title: 'Test chat' }],
       );
-    if (pathname.endsWith('/documents')) return json([{ id: documentId, title: 'Wordcraft test' }]);
+    if (pathname.endsWith('/documents'))
+      return json([
+        { id: documentId, title: 'Wordcraft test' },
+        ...(contract.otherDocuments ?? []),
+      ]);
     if (pathname.endsWith(`/documents/${documentId}`))
       return json({ id: documentId, title: 'Wordcraft test' });
     return json([]);
@@ -243,6 +294,8 @@ async function fixture(
       failSave = true;
     },
     saves: () => saves,
+    metadataReads: () => metadataReads,
+    contentsReads: () => contentsReads,
     bytes: () => bytes,
     lock: () => lock,
     releases: () => releases,
@@ -886,4 +939,106 @@ test('page exit releases the exact lock, and a reload can reopen the existing do
   });
   expect(data.lock()).not.toBe(previous);
   await expect(page.getByText(/Showing the last saved copy read-only/)).toHaveCount(0);
+});
+
+test('opens and saves with reported versions, without any metadata request', async ({ page }) => {
+  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+  const data = await fixture(page, 'write', null, false, { versionHeaders: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  await expect(save).toBeEnabled({ timeout: 90000 });
+  expect(data.metadataReads()).toBe(0);
+  expect(data.contentsReads()).toBe(1);
+  await command(page, 'command', { command: 'select.all' });
+  const range = await command(page, 'selection');
+  await command(page, 'replace', { handle: range.result?.handle, text: 'Saved with headers' });
+  await save.click();
+  await expect.poll(data.saves).toBe(1);
+});
+
+test('refetches when the version reported with the lock is newer than the prefetch', async ({
+  page,
+}) => {
+  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+  const data = await fixture(page, 'write', null, false, {
+    versionHeaders: true,
+    savedElsewhereAtLock: 'Saved by another editor',
+  });
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled({
+    timeout: 90000,
+  });
+  expect(data.contentsReads()).toBe(2);
+  expect(data.metadataReads()).toBe(0);
+  await command(page, 'command', { command: 'select.all' });
+  expect((await command(page, 'selection')).result?.text).toContain('Saved by another editor');
+});
+
+test('without reported versions the DOCX is downloaded once', async ({ page }) => {
+  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+  const data = await fixture(page);
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  await expect(save).toBeEnabled({ timeout: 90000 });
+  expect(data.contentsReads()).toBe(1);
+  // Once to identify the prefetched bytes, once more after the lock is held.
+  expect(data.metadataReads()).toBe(2);
+  await command(page, 'command', { command: 'select.all' });
+  const range = await command(page, 'selection');
+  await command(page, 'replace', { handle: range.result?.handle, text: 'Saved without headers' });
+  await save.click();
+  await expect.poll(data.saves).toBe(1);
+});
+
+test('without reported versions a save during the download fetches the newer file', async ({
+  page,
+}) => {
+  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+  const data = await fixture(page, 'write', null, false, {
+    savedElsewhereAfterRead: 'Saved by another editor',
+  });
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled({
+    timeout: 90000,
+  });
+  expect(data.contentsReads()).toBe(2);
+  await command(page, 'command', { command: 'select.all' });
+  expect((await command(page, 'selection')).result?.text).toContain('Saved by another editor');
+});
+
+test('opening a document deleted since it was listed leaves it and refreshes the list', async ({
+  page,
+}) => {
+  await page.route('**/wordcraft/index.html*', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '<canvas id="wordcraft_canvas"></canvas>' }),
+  );
+  const removed = { id: '00000000-0000-4000-8000-0000000000fe', title: 'Removed elsewhere' };
+  const deleted = new Set<string>();
+  const otherDocuments = [removed];
+  await fixture(page, 'write', null, false, { deleted, otherDocuments });
+  const row = page.getByRole('link', { name: removed.title, exact: true });
+  const toggle = page.getByRole('button', { name: 'Documents', exact: true });
+  if (!(await row.isVisible())) await toggle.click();
+  await expect(row).toBeVisible();
+  // Another tab deletes the document while this workspace still lists it.
+  deleted.add(removed.id);
+  otherDocuments.length = 0;
+  await row.click();
+  await expect(page).toHaveURL(new RegExp(`/documents/${documentId}$`));
+  await expect(row).toHaveCount(0);
+});
+
+test('a link to a deleted document lands on a current one without looping', async ({ page }) => {
+  await page.route('**/wordcraft/index.html*', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '<canvas id="wordcraft_canvas"></canvas>' }),
+  );
+  const missing = '00000000-0000-4000-8000-0000000000ff';
+  await fixture(page, 'write', null, false, { deleted: new Set([missing]) });
+  const visited: string[] = [];
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) visited.push(new URL(frame.url()).pathname);
+  });
+  await page.goto(`/projects/${projectId}/documents/${missing}`);
+  await expect(page).toHaveURL(new RegExp(`/documents/${documentId}$`));
+  await page.waitForTimeout(1000);
+  // Next can report the same URL twice while hydrating. A loop would return to it afterwards.
+  const landed = visited.findIndex((path) => path.endsWith(documentId));
+  expect(landed).toBeGreaterThan(0);
+  expect(visited.slice(landed).filter((path) => path.endsWith(missing))).toEqual([]);
 });

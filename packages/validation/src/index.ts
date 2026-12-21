@@ -276,3 +276,15 @@ export const wordcraftPreviewDecisionSchema = z.object({
     .object({ id: z.string().min(1).max(100), decision: z.enum(['accept', 'reject']) })
     .strict(),
 });
+
+export const projectSummarySchema = z.object({
+  id: z.string().uuid(),
+  name: z.string(),
+  description: z.string(),
+  role: z.string(),
+  updatedAt: z.string(),
+  documentCount: z.number().int().nonnegative(),
+  // Absent from older APIs and null for empty projects; the project URL resolves both.
+  defaultDocumentId: z.string().uuid().nullish(),
+});
+export type ProjectSummary = z.infer<typeof projectSummarySchema>;

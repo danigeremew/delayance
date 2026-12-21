@@ -111,6 +111,11 @@ test('document sidebar creates, opens, renames, imports, and deletes documents t
     expect(
       await (await page.request.get(`${base}/${imported.id}/office/download`, { headers })).body(),
     ).toEqual(bytes);
+    // The imported document's editor takes focus when it finishes loading, which closes any open
+    // menu. Wait for it before opening one.
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled({
+      timeout: 90_000,
+    });
     await page.getByRole('button', { name: 'Actions for Notes', exact: true }).click();
     await page.screenshot({ path: testInfo.outputPath('document-actions.png') });
     await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();

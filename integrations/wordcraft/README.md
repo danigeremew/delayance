@@ -78,6 +78,22 @@ verification results together. Pulling upstream alone does not upgrade the runni
 The old `workspace-v1.patch` and `legacy.patch` are retained as historical migration references;
 preparation no longer applies or reverses patches inside the upstream clone.
 
+### Opening a document
+
+The dashboard links straight to the project's default document: `GET /projects` returns
+`defaultDocumentId`, chosen by one batched query with the same order as the document list
+(`updatedAt` descending, then `id`). Empty projects and older APIs use `/projects/<id>`, which
+resolves the document itself. A link to a deleted document returns to that route.
+
+`GET /wopi/files/<id>/contents` and a successful `LOCK` carry `X-Delayance-File-Version`
+(`<version>:<sha256>`), exposed through CORS. The contents value comes from the same database row
+as the content-addressed file key. The lock value is read after the lock is held. A writer whose
+prefetched version differs refetches before editing. Without either header the editor reads
+`CheckFileInfo` in the earlier order, so a new web build works with an older API and an older web
+build ignores the headers. The API caches preflights for 600 seconds
+(`Access-Control-Max-Age`). WOPI URLs contain the session token, so each session's `LOCK` still
+preflights once.
+
 ### Browser asset delivery
 
 The launcher loads its matching JS and WASM from `/wordcraft/assets/<release>/`. The release ID

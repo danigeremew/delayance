@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { officeReleaseLockSchema, officeSessionRequestSchema } from '@delayance/validation';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
+import { FILE_VERSION_HEADER } from '../common/cors';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -96,7 +97,8 @@ export class WopiController {
     @Req() req: Request,
     @Res() response: Response,
   ) {
-    const file = await this.office.getFile(await this.session(documentId, req));
+    const { file, version } = await this.office.getFile(await this.session(documentId, req));
+    response.setHeader(FILE_VERSION_HEADER, version);
     response.status(200).send(file);
   }
 
@@ -146,6 +148,12 @@ export class WopiController {
       response.setHeader('X-WOPI-Lock', result.lock ?? '');
       response.setHeader('X-WOPI-LockFailureReason', 'The document is locked by another editor');
       return response.status(409).send();
+    }
+    if (operation === 'LOCK') {
+      // The lock is already held. A failed lookup must not turn into a failed response that
+      // leaves it orphaned; the editor falls back to reading the metadata.
+      const version = await this.office.getVersion(session).catch(() => null);
+      if (version) response.setHeader(FILE_VERSION_HEADER, version);
     }
     return response.status(200).send();
   }

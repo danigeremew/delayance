@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
+import { readProject } from '@/lib/project-read';
 
 export function ProjectName({ projectId }: { projectId: string }) {
   const [name, setName] = useState('Project');
@@ -16,7 +17,7 @@ export function ProjectName({ projectId }: { projectId: string }) {
 
   useEffect(() => {
     let mounted = true;
-    void apiFetch<{ name: string; role: string }>(`/projects/${projectId}`)
+    void readProject(projectId)
       .then((project) => {
         if (!mounted) return;
         setName(project.name);

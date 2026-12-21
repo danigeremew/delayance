@@ -284,3 +284,117 @@ The 17 build tests passed. Uncached typecheck, lint and unit checks passed. The 
 suite passed 55 tests with the local API running. The seven loopback cases and two opt-in
 benchmarks skipped in that configuration all passed separately, covering all 64 cases. The
 repository formatting check reported 40 warnings outside the change set.
+
+## Cached-open verification — 2026-12-21
+
+Follows the [cached startup plan](../../docs/WORDCRAFT_CACHED_STARTUP_PLAN.md) from commit
+`4b09fec`. Wordcraft pin, upstream checkout and asset release (`39a8e044…`) are unchanged. All
+measurements are local. Production has not been measured with these changes.
+
+### Changes
+
+- `GET /projects` returns `defaultDocumentId` from one batched `DISTINCT ON` query, using the
+  document list's order with an `id` tiebreak. Dashboard links open that document directly.
+- Contents and `LOCK` responses carry the saved version. A writer no longer calls
+  `CheckFileInfo` before or after locking, and keeps that path for older servers.
+- Preflights are cached for 600 s.
+- Components mounted together share the in-flight `GET /projects/<id>`.
+
+### Method
+
+Persistent headless Chromium 149, one worker, real clicks, first accepted character, ten trials per
+case, loopback and 20 Mbps / 80 ms, with 5.5 s idle before each open (Chromium otherwise reuses a
+preflight for 5 s, which real reopens do not). `wordcraft-measure.ts` is the shared
+instrumentation. The fixture benchmark's server mirrors the API's CORS and version headers, so
+only the real-API runs measure the backend change. Sanitized traces are under
+`.wordcraft/performance-results/cached-startup/`.
+
+Sequential before and after runs were not comparable: load average was 1–3.5 during the baselines
+and 3–6 during the later runs. The controlled result alternates the original build (a temporary
+worktree of `4b09fec`) and this one against the same real API, PostgreSQL and Redis, five rounds of
+two trials each side with alternating order.
+
+### Real API, alternating A/B (seconds, ten trials per side)
+
+| Profile | Open         | Median before → after | Mean before → after | Slowest before → after | API requests | Preflights |
+| ------- | ------------ | --------------------: | ------------------: | ---------------------: | -----------: | ---------: |
+| 20 Mbps | Cold         |         6.280 → 6.011 |       6.469 → 5.933 |          7.524 → 6.914 |      14 → 10 |      8 → 8 |
+| 20 Mbps | Reopen       |         1.418 → 1.346 |       1.626 → 1.374 |          2.677 → 1.699 |       13 → 9 |      8 → 2 |
+| 20 Mbps | Switch small |         1.256 → 1.199 |       1.423 → 1.329 |          2.248 → 2.154 |       11 → 9 |      6 → 4 |
+| 20 Mbps | Switch large |         2.480 → 2.370 |       2.739 → 2.559 |          3.781 → 4.306 |       11 → 9 |      6 → 4 |
+| Loop    | Cold         |         1.382 → 1.429 |       1.586 → 1.591 |          2.464 → 2.326 |      14 → 10 |      8 → 8 |
+| Loop    | Reopen       |         1.279 → 1.253 |       1.418 → 1.298 |          2.166 → 1.852 |       13 → 9 |      8 → 2 |
+| Loop    | Switch small |         1.104 → 1.155 |       1.260 → 1.251 |          2.210 → 2.179 |       11 → 9 |      6 → 4 |
+| Loop    | Switch large |         1.737 → 1.472 |       1.908 → 1.793 |          3.358 → 3.087 |       11 → 9 |      6 → 4 |
+
+No timeouts or failed trials. No duplicate WASM requests; zero WASM bytes on every warm open. Each
+trial checked the saved text is in the opened document only. Median gains are about 4–5% at 20 Mbps
+and within noise on loopback. Stage means at 20 Mbps reopen: click to session 323 → 125 ms, version
+recheck and handoff 88 → 5 ms. Lock (≈110 ms) and session-to-iframe (≈100 ms) did not change.
+
+The one remaining repeated request is the AI panel listing chats again after creating one for a new
+document. The remaining reopen preflights are the AI proposals read and `LOCK`, whose URL carries
+the new session token.
+
+### Sequential runs (for completeness)
+
+Fixture, median seconds before → after: 20 Mbps cold 7.649 → 7.781, reopen 2.595 → 2.384,
+switch small 2.761 → 2.487, large 3.273 → 3.381; loopback 2.457 → 2.396, 2.398 → 2.216,
+2.208 → 2.176, 3.005 → 2.911. Real API: 20 Mbps 7.648 → 7.121, 2.560 → 2.283, 2.459 → 2.339,
+3.902 → 3.794; loopback 2.229 → 2.540, 2.200 → 2.204, 2.006 → 2.267, 3.065 → 3.462. Treat these
+as confounded by load.
+
+### Production goals
+
+The 2.5 s reopen and 1.5 s switch goals are about production (5.17 s and 3.08 s today) and are not
+demonstrated. These changes remove the redirect page's work and one to two round trips plus
+preflights. They do not touch the session request (≈800 ms in the production trace) or the lock
+round trip, so meeting both goals from them alone is unlikely.
+
+Not done: starting the editor iframe before the session response. It would need the launcher URL
+before the session, and buffering of editor messages. Its gain is bounded by the smaller of the
+session latency and iframe startup (≈0.45–0.55 s in the production trace). Same-origin API routing
+and iframe reuse were not evaluated further.
+
+### Checks
+
+`pnpm wordcraft:test` 17 passed; `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build` passed;
+`pnpm format:check` reports 38 warnings in untouched files. `pnpm test:e2e --workers=1` passed 60
+with 11 skips (2 fixture benchmarks, 2 real-API benchmarks, 7 loopback tests that need the API
+port). The loopback tests passed 7/7 with the API stopped.
+
+`document-crud.spec.ts` failed once in a full run: the editor takes focus when it finishes loading
+and closes an open document menu. The original build failed the same step in 3 of 8 runs (4 of 8
+with this change). The test now waits for the editor before opening the menu and passed 8 of 8.
+The product behaviour is unchanged.
+
+### Follow-up pass — 2026-12-21
+
+- Against a server that does not report file versions, the editor now hashes the prefetched DOCX
+  and compares it with the SHA-256 in the metadata version. It downloads the file a second time only
+  when a save landed in between.
+- A refused editor session now reloads the document list and leaves a deleted document. Previously
+  this was checked only when the workspace first mounted, so switching to a stale sidebar row or
+  history entry stayed on an error.
+- The benchmark now records `ready` (Save enabled) and `editLatency` (first keydown to Undo enabled)
+  from inside the page, and reports the rest of `firstEdit` as `harnessOverhead`.
+
+Fixture benchmark, 20 Mbps / 80 ms, 5 runs per build, medians in milliseconds before → after:
+
+| Open         | ready       | editLatency | harnessOverhead | firstEdit   |
+| ------------ | ----------- | ----------- | --------------- | ----------- |
+| cold         | 6286 → 6283 | 317 → 285   | 546 → 499       | 7140 → 7088 |
+| reopen       | 1381 → 1451 | 313 → 271   | 613 → 519       | 2249 → 2229 |
+| switch small | 1346 → 1282 | 205 → 219   | 671 → 616       | 2226 → 2127 |
+| switch large | 2296 → 2302 | 265 → 291   | 812 → 749       | 3391 → 3420 |
+
+The fixture reports versions, so neither change is on this path; the differences are run-to-run
+noise. Roughly 500–800 ms of `firstEdit` is Playwright waiting and input, so compare `ready` and
+`editLatency` rather than `firstEdit` across future changes. Earlier tables above used `firstEdit`.
+
+Starting the editor iframe before the session response was deferred: the launcher URL and allowed
+message origin currently come from that authorized response, and doing it early needs the client to
+assume both and buffer the editor's first messages.
+
+Checks: typecheck, lint, unit tests and build passed; `pnpm test:e2e --workers=1` passed 63 with 11
+skipped, and the 7 loopback behaviour tests among the skips passed with the API stopped.

@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import {
   applyOperation,
@@ -58,6 +58,7 @@ export class DocumentsService {
     private readonly jobs: JobsService,
   ) {}
 
+  // The id tiebreak keeps ties stable and matches the project list's default document.
   list(projectId: string) {
     return this.database.db
       .select({
@@ -71,7 +72,7 @@ export class DocumentsService {
       })
       .from(documents)
       .where(eq(documents.projectId, projectId))
-      .orderBy(desc(documents.updatedAt));
+      .orderBy(desc(documents.updatedAt), asc(documents.id));
   }
 
   async get(projectId: string, documentId: string) {

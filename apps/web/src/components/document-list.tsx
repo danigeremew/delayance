@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
+import { readProject } from '@/lib/project-read';
 
 type DocumentRow = { id: string; title: string };
 
@@ -40,7 +41,7 @@ export function DocumentsList({
 
   useEffect(() => {
     let active = true;
-    void apiFetch<{ role: string }>(`/projects/${projectId}`)
+    void readProject(projectId)
       .then((project) => {
         if (active) setRole(project.role);
       })

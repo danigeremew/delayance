@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import { apiDownload, apiFetch } from '@/lib/api';
 import { useWorkspaceStore } from '@/lib/workspace-store';
 import { BrandLogo } from '@/components/brand-logo';
@@ -32,6 +32,7 @@ export function DocumentWorkspace() {
   const setLeftTab = useWorkspaceStore((state) => state.setLeftTab);
   const workspace = useRef<HTMLDivElement>(null);
   const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  const router = useRouter();
   const currentDocument = useRef(documentId);
   currentDocument.current = documentId;
   const [layoutState, setLayoutState] = useState<{
@@ -113,7 +114,11 @@ export function DocumentWorkspace() {
       });
   };
   const loadDocs = useCallback(async () => {
-    setDocs(await apiFetch<{ id: string; title: string }[]>(`/projects/${projectId}/documents`));
+    const rows = await apiFetch<{ id: string; title: string }[]>(
+      `/projects/${projectId}/documents`,
+    );
+    setDocs(rows);
+    return rows;
   }, [projectId]);
 
   useEffect(() => {
@@ -121,6 +126,30 @@ export function DocumentWorkspace() {
       setError(cause instanceof Error ? cause.message : 'Failed to load documents'),
     );
   }, [loadDocs]);
+
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // A link, history entry or sidebar row can name a document that has since been deleted. Check
+  // a fresh list whenever opening one fails; the project route then picks a current document (or
+  // shows the empty project), so it cannot send us back to this one.
+  const leaveIfDeleted = () => {
+    void loadDocs()
+      .then((rows) => {
+        if (
+          mounted.current &&
+          currentDocument.current === documentId &&
+          !rows.some((row) => row.id === documentId)
+        )
+          router.replace(`/projects/${projectId}`);
+      })
+      // The editor already shows why it could not open.
+      .catch(() => undefined);
+  };
 
   const setAdapter = useCallback(
     (value: EditorAdapter | null) => setEditorState(value ? { documentId, value } : null),
@@ -280,6 +309,7 @@ export function DocumentWorkspace() {
             loadingInsets={{ ...chromeInsets, left: panels.left, right: panels.right }}
             onError={setEditorError}
             onLockConflict={setLockConflict}
+            onSessionError={leaveIfDeleted}
           />
         </main>
         {panels.left > 0 ? (

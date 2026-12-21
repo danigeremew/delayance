@@ -17,6 +17,11 @@ import { WordcraftEditorAdapter } from '@/editor/wordcraft-adapter';
 import { editorRegions, type WordcraftLayout } from '@/editor/workspace-layout';
 import type { EditorAdapter, EditorSaveState } from '@/editor/adapter';
 
+async function sha256(bytes: Uint8Array) {
+  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes).buffer);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 interface Session {
   actionUrl: string;
   wopiSource: string;
@@ -35,8 +40,11 @@ export function WordcraftEditor({
   onLayout,
   onError,
   onLockConflict,
+  onSessionError,
   loadingInsets,
 }: {
+  /** The session was refused, for example because the document no longer exists. */
+  onSessionError: () => void;
   loadingInsets?: { top: number; bottom: number; left: number; right: number };
   leftWidth: number;
   rightWidth: number;
@@ -52,6 +60,8 @@ export function WordcraftEditor({
   const [session, setSession] = useState<Session | null>(null);
   const retryRef = useRef(onRetry);
   retryRef.current = onRetry;
+  const sessionErrorRef = useRef(onSessionError);
+  sessionErrorRef.current = onSessionError;
   const frame = useRef<HTMLIFrameElement>(null);
   const documentLoaded = useRef(false);
   const container = useRef<HTMLDivElement>(null);
@@ -127,6 +137,7 @@ export function WordcraftEditor({
         if (active) {
           setError(cause instanceof Error ? cause.message : 'Could not start Wordcraft.');
           onSaveState('error');
+          sessionErrorRef.current();
         }
       });
     return () => {
@@ -186,8 +197,18 @@ export function WordcraftEditor({
       hasLock = false;
       releaseEditorLock(wopiUrl, lock);
     };
+    // Absent on older servers; an unexpected value is ignored in favour of the metadata request.
+    const versionHeader = (response: Response) => {
+      const parsed = wordcraftWopiInfoSchema.shape.Version.safeParse(
+        response.headers.get('x-delayance-file-version'),
+      );
+      return parsed.success ? parsed.data : null;
+    };
+    const readVersion = async () =>
+      wordcraftWopiInfoSchema.parse(await (await fetchWopi(wopiUrl)).json()).Version;
+    /** Returns the saved version reported with the lock, when the server provides it. */
     const lockFile = async (operation: 'LOCK' | 'REFRESH_LOCK') => {
-      await fetchWopi(wopiUrl, {
+      const response = await fetchWopi(wopiUrl, {
         method: 'POST',
         signal: AbortSignal.timeout(10000),
         headers: { 'X-WOPI-Override': operation, 'X-WOPI-Lock': lock },
@@ -197,16 +218,17 @@ export function WordcraftEditor({
         releaseLock();
         throw new Error('Editor closed.');
       }
+      return versionHeader(response);
     };
     const acquireLock = async () => {
       try {
-        await lockFile('LOCK');
+        return await lockFile('LOCK');
       } catch (cause) {
         if (!(cause instanceof EditorLockConflictError)) throw cause;
         // A fast reload can reach LOCK before the previous iframe's release beacon is handled.
         await new Promise((resolve) => window.setTimeout(resolve, 250));
         if (!active || suspended || startupFailed) throw new Error('Editor closed.');
-        await lockFile('LOCK');
+        return await lockFile('LOCK');
       }
     };
     const adapter = new WordcraftEditorAdapter(iframe, origin, session.accessToken, () => {
@@ -224,11 +246,17 @@ export function WordcraftEditor({
       const file = await fetchWopi(contentsUrl);
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!bytes.length || bytes.length > 100 * 1024 * 1024) throw new Error('Invalid DOCX size.');
-      return bytes;
+      return { bytes, version: versionHeader(file) };
     };
     const prepareDocument = async () => {
-      const info = wordcraftWopiInfoSchema.parse(await (await fetchWopi(wopiUrl)).json());
-      return { version: info.Version, bytes: await readContents() };
+      const first = await readContents();
+      if (first.version) return { bytes: first.bytes, version: first.version };
+      // Older servers: the version ends with the SHA-256 of its file, which shows whether the
+      // bytes already read belong to it. Download again only when they do not.
+      const current = await readVersion();
+      if (current.endsWith(`:${await sha256(first.bytes)}`))
+        return { bytes: first.bytes, version: current };
+      return { bytes: (await readContents()).bytes, version: current };
     };
     // Read ahead while WASM starts, but wait for the validated editor handshake before locking.
     let preparedDocument: ReturnType<typeof prepareDocument> | undefined;
@@ -241,17 +269,21 @@ export function WordcraftEditor({
       let bytes = prepared.bytes;
       version = prepared.version;
       if (writable) {
+        let locked: string | null = null;
         try {
-          await acquireLock();
+          locked = await acquireLock();
         } catch (cause) {
           if (!(cause instanceof EditorLockConflictError)) throw cause;
           writable = false;
           if (active) onLockConflict(true);
         }
         // A save during startup must not leave the editor working from a stale prefetched file.
-        const info = wordcraftWopiInfoSchema.parse(await (await fetchWopi(wopiUrl)).json());
-        if (info.Version !== version) bytes = await readContents();
-        version = info.Version;
+        const current = locked ?? (await readVersion());
+        if (current !== version) {
+          const latest = await readContents();
+          bytes = latest.bytes;
+          version = latest.version ?? current;
+        }
       }
       if (active && !suspended)
         iframe.contentWindow?.postMessage(
@@ -278,10 +310,7 @@ export function WordcraftEditor({
           body: new Uint8Array(bytes).buffer,
         });
         const result = wordcraftSaveSchema.parse(await response.json());
-        const hash = new Uint8Array(
-          await crypto.subtle.digest('SHA-256', new Uint8Array(bytes).buffer),
-        );
-        version = `${result.version}:${Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+        version = `${result.version}:${await sha256(bytes)}`;
         if (active) {
           setError(null);
           onError(null);
@@ -385,9 +414,8 @@ export function WordcraftEditor({
         post('Host_PostmessageReady', {});
       } else if (writable) {
         void (async () => {
-          await lockFile('LOCK');
-          const info = wordcraftWopiInfoSchema.parse(await (await fetchWopi(wopiUrl)).json());
-          if (info.Version !== version) {
+          const current = (await lockFile('LOCK')) ?? (await readVersion());
+          if (current !== version) {
             releaseLock();
             throw new Error(
               'The saved document changed while you were away. Reopen this document before saving.',

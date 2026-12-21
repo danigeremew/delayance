@@ -1,5 +1,5 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { and, count, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray } from 'drizzle-orm';
 import type { ProjectRole } from '@delayance/shared-types';
 import { DatabaseService } from '../database/database.service';
 import { documents, projectAiSettings, projectMembers, projects, users } from '../database/schema';
@@ -45,9 +45,22 @@ export class ProjectsService {
 
     const countByProject = new Map(docCounts.map((d) => [d.projectId, Number(d.documentCount)]));
 
+    // One batched query for every project's default document. The ordering must stay identical to
+    // DocumentsService.list, so the dashboard opens the same document the sidebar lists first.
+    const defaults = await this.database.db
+      .selectDistinctOn([documents.projectId], {
+        projectId: documents.projectId,
+        documentId: documents.id,
+      })
+      .from(documents)
+      .where(inArray(documents.projectId, ids))
+      .orderBy(documents.projectId, desc(documents.updatedAt), asc(documents.id));
+    const defaultByProject = new Map(defaults.map((d) => [d.projectId, d.documentId]));
+
     return rows.map((r) => ({
       ...r,
       documentCount: countByProject.get(r.id) ?? 0,
+      defaultDocumentId: defaultByProject.get(r.id) ?? null,
     }));
   }
 

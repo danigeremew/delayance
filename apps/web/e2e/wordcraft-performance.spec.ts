@@ -6,12 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, expect, test, type Page } from '@playwright/test';
 import JSZip from 'jszip';
+import { instrument, measureOpen, summarize, trackNetwork, type Sample } from './wordcraft-measure';
 
 const enabled = process.env.WORDCRAFT_BENCHMARK === '1';
 const apiUrl = new URL(process.env.PLAYWRIGHT_API_URL ?? 'http://localhost:48722');
 const projectId = '00000000-0000-4000-8000-000000000012';
 const documents = [
   { id: '00000000-0000-4000-8000-000000000013', title: 'Small fixture' },
+  { id: '00000000-0000-4000-8000-000000000015', title: 'Second small fixture' },
   { id: '00000000-0000-4000-8000-000000000014', title: 'Large fixture' },
 ];
 
@@ -40,13 +42,14 @@ async function docx(paragraphs: number) {
 async function benchmarkApi(web: string) {
   if (!['localhost', '127.0.0.1'].includes(apiUrl.hostname))
     throw new Error('Benchmark API must be local');
-  const fixtures = await Promise.all([docx(1), docx(1200)]);
+  const fixtures = await Promise.all([docx(1), docx(1), docx(1200)]);
   const versions = fixtures.map((bytes) => '1:' + createHash('sha256').update(bytes).digest('hex'));
   const project = {
     id: projectId,
     name: 'Wordcraft benchmark',
     description: '',
     documentCount: documents.length,
+    defaultDocumentId: documents[0]!.id,
     role: 'owner',
     updatedAt: '2026-01-01T00:00:00Z',
   };
@@ -71,6 +74,9 @@ async function benchmarkApi(web: string) {
       request.headers['access-control-request-headers'] ?? '',
     );
     response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    // Mirror the API's CORS policy (apps/api/src/common/cors.ts).
+    response.setHeader('Access-Control-Max-Age', '600');
+    response.setHeader('Access-Control-Expose-Headers', 'X-Delayance-File-Version');
     response.setHeader('Cache-Control', 'no-store');
     requested.push(path);
     const json = (value: unknown) => {
@@ -106,6 +112,7 @@ async function benchmarkApi(web: string) {
         if (override === 'LOCK') {
           const startTime = Date.now();
           held.set(id, String(request.headers['x-wopi-lock']));
+          response.setHeader('X-Delayance-File-Version', versions[index]!);
           response.once('finish', () => locks.push({ startTime, endTime: Date.now() }));
         }
         if (override === 'UNLOCK' && held.get(id) === request.headers['x-wopi-lock'])
@@ -114,6 +121,7 @@ async function benchmarkApi(web: string) {
       }
       if (path.endsWith('/contents')) {
         response.setHeader('Content-Type', 'application/octet-stream');
+        response.setHeader('X-Delayance-File-Version', versions[index]!);
         return response.end(fixtures[index]);
       }
       return json({ Version: versions[index] });
@@ -140,7 +148,8 @@ const profiles = [
   { name: 'loopback', latency: 0, throughput: -1 },
   { name: '20Mbps-80ms', latency: 80, throughput: 2_500_000 },
 ];
-const phases = ['cold', 'reopen', 'switch'] as const;
+// cold and reopen open the project from the dashboard; the switches use the sidebar.
+const phases = ['cold', 'reopen', 'switch-small', 'switch-large'] as const;
 
 for (const profile of profiles) {
   test(`Wordcraft startup benchmark ${profile.name}`, async ({ baseURL }) => {
@@ -154,305 +163,73 @@ for (const profile of profiles) {
     const target = new URL(baseURL!);
     if (!['localhost', '127.0.0.1'].includes(target.hostname))
       throw new Error('Benchmark web server must be local');
-    const { server, fixtureBytes, locks, saved } = await benchmarkApi(target.origin);
-    const samples: Array<{ phase: string; firstEdit: number; wasmBytes: number }> = [];
-    const failures: Record<string, number> = {};
-    const duplicates: string[] = [];
+    const { server, fixtureBytes, saved } = await benchmarkApi(target.origin);
+    const samples: Record<string, Sample[]> = {};
     const misdirected: string[] = [];
     try {
       for (let run = 0; run < runs; run += 1) {
         const profilePath = await mkdtemp(join(tmpdir(), 'delayance-wordcraft-browser-'));
+        const context = await chromium.launchPersistentContext(profilePath, {
+          baseURL,
+          viewport: { width: 1440, height: 900 },
+          args: ['--enable-unsafe-swiftshader'],
+        });
         try {
-          const context = await chromium.launchPersistentContext(profilePath, {
-            baseURL,
-            viewport: { width: 1440, height: 900 },
-            args: ['--enable-unsafe-swiftshader'],
-          });
-          try {
-            await context.addInitScript(() => {
-              const instantiate = WebAssembly.instantiateStreaming;
-              WebAssembly.instantiateStreaming = async (...args) => {
-                performance.mark('wasm-stream-start');
-                try {
-                  return await instantiate(...args);
-                } finally {
-                  performance.mark('wasm-stream-end');
-                }
-              };
-              if (window !== window.top) return;
-              // Mark the real pointer click on a document link, not a script-dispatched one.
-              window.addEventListener(
-                'click',
-                (event) => {
-                  if (
-                    event.isTrusted &&
-                    event.target instanceof Element &&
-                    event.target.closest('a[href^="/projects/"]')
-                  )
-                    performance.mark('open-click');
-                },
-                true,
-              );
-              let workspaceMounted = false;
-              new MutationObserver(() => {
-                const mounted = Boolean(document.querySelector('[data-testid="editor-workspace"]'));
-                if (mounted && !workspaceMounted) {
-                  performance.mark('workspace-mounted');
-                  requestAnimationFrame(() =>
-                    requestAnimationFrame(() => performance.mark('workspace-painted')),
-                  );
-                }
-                workspaceMounted = mounted;
-              }).observe(document, { childList: true, subtree: true });
-              window.addEventListener('message', (event) => {
-                const frame = document.querySelector<HTMLIFrameElement>(
-                  'iframe[title="Wordcraft"]',
-                );
-                if (event.source !== frame?.contentWindow || event.origin !== location.origin)
-                  return;
-                if (typeof event.data !== 'string') return;
-                const data = JSON.parse(event.data);
-                const status = data?.Values?.Status;
-                if (status === 'Frame_Ready' || status === 'Document_Loaded')
-                  performance.mark(status);
-                if (data?.MessageId === 'Delayance_Layout') performance.mark('layout');
-              });
+          await instrument(context);
+          const page = context.pages()[0] ?? (await context.newPage());
+          const cdp = await context.newCDPSession(page);
+          await cdp.send('Network.enable');
+          if (profile.latency)
+            await cdp.send('Network.emulateNetworkConditions', {
+              offline: false,
+              latency: profile.latency,
+              downloadThroughput: profile.throughput,
+              uploadThroughput: profile.throughput,
             });
-            const page = context.pages()[0] ?? (await context.newPage());
-            page.setDefaultTimeout(8000);
-            const cdp = await context.newCDPSession(page);
-            await cdp.send('Network.enable');
-            if (profile.latency) {
-              await cdp.send('Network.emulateNetworkConditions', {
-                offline: false,
-                latency: profile.latency,
-                downloadThroughput: profile.throughput,
-                uploadThroughput: profile.throughput,
-              });
+          const network = await trackNetwork(page);
+          for (const phase of phases) {
+            saved.clear();
+            const index = phase === 'switch-small' ? 1 : phase === 'switch-large' ? 2 : 0;
+            const target = documents[index]!;
+            if (phase === 'cold' || phase === 'reopen') {
+              await page.goto('/projects');
+              await expect(page.getByRole('link', { name: /Wordcraft benchmark/ })).toBeVisible();
+            } else {
+              const toggle = page.getByRole('button', { name: 'Documents', exact: true });
+              const link = page.getByRole('link', { name: target.title, exact: true });
+              if (!(await link.isVisible())) await toggle.click();
+              await expect(link).toBeVisible();
             }
-            const wasm = new Map<string, { status: number; bytes: number; cached: boolean }>();
-            cdp.on('Network.requestWillBeSent', ({ requestId, request }) => {
-              if (new URL(request.url).pathname.endsWith('/wordcraft_bg.wasm'))
-                wasm.set(requestId, { status: 0, bytes: 0, cached: false });
-            });
-            cdp.on('Network.requestServedFromCache', ({ requestId }) => {
-              const item = wasm.get(requestId);
-              if (item) item.cached = true;
-            });
-            cdp.on('Network.responseReceived', ({ requestId, response }) => {
-              const item = wasm.get(requestId);
-              if (item) {
-                item.status = response.status;
-                item.cached ||= Boolean(response.fromDiskCache);
-              }
-            });
-            cdp.on('Network.responseReceivedExtraInfo', ({ requestId, statusCode }) => {
-              const item = wasm.get(requestId);
-              if (item && statusCode === 304) item.cached = true;
-            });
-            cdp.on('Network.loadingFinished', ({ requestId, encodedDataLength }) => {
-              const item = wasm.get(requestId);
-              if (item) item.bytes = encodedDataLength;
-            });
-
-            for (const phase of phases) {
-              let step = 'workspace';
-              try {
-                if (phase !== 'switch') await page.goto('/projects');
-                // The previous phase saved and verified its text before this switch starts.
-                if (phase === 'switch')
-                  await page.getByRole('button', { name: 'Documents', exact: true }).click();
-                wasm.clear();
-                locks.length = 0;
-                saved.clear();
-                step = 'document link';
-                const href =
-                  phase === 'switch'
-                    ? `/projects/${projectId}/documents/${documents[1]!.id}`
-                    : `/projects/${projectId}`;
-                const link = page.locator(`a[href="${href}"]`);
-                await link.click();
-                if (phase === 'switch') {
-                  step = 'switch navigation';
-                  await expect(page).toHaveURL(new RegExp(`/documents/${documents[1]!.id}$`));
-                }
-                try {
-                  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled(
-                    {
-                      timeout: 92_000,
-                    },
-                  );
-                } catch {
-                  failures[phase] = (failures[phase] ?? 0) + 1;
-                  console.log(
-                    JSON.stringify({
-                      run,
-                      profile: profile.name,
-                      phase,
-                      failure: 'editor-ready timeout',
-                    }),
-                  );
-                  break;
-                }
-                step = 'first input';
-                const iframe = page.locator('iframe[title="Wordcraft"]');
-                await expect(iframe).toBeVisible();
-                const bounds = (await iframe.boundingBox())!;
-                const token = `bench${run}${phase}`;
-                await page.mouse.click(bounds.x + 710, bounds.y + 240);
-                // Measure the first accepted character; the rest is typed after the measurement.
-                await page.keyboard.type(token[0]!);
-                await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled({
-                  timeout: 5000,
-                });
-                const { openAt, ...times } = await page.evaluate(() => {
-                  const start = performance.getEntriesByName('open-click').at(-1)!.startTime;
-                  const frame = document.querySelector<HTMLIFrameElement>(
-                    'iframe[title="Wordcraft"]',
-                  );
-                  const clock = frame?.contentWindow?.performance;
-                  const marks = (source: Performance, names: string[]) =>
-                    Object.fromEntries(
-                      names.map((name) => {
-                        const value = source
-                          .getEntriesByName(name)
-                          .find(
-                            (entry) =>
-                              source.timeOrigin + entry.startTime >= performance.timeOrigin + start,
-                          );
-                        return [
-                          name,
-                          value
-                            ? Math.round(
-                                source.timeOrigin -
-                                  performance.timeOrigin +
-                                  value.startTime -
-                                  start,
-                              )
-                            : null,
-                        ];
-                      }),
-                    );
-                  const resources = (source: Performance) =>
-                    (source.getEntriesByType('resource') as PerformanceResourceTiming[])
-                      .filter(
-                        (item) =>
-                          source.timeOrigin + item.startTime >= performance.timeOrigin + start,
-                      )
-                      .flatMap((item) => {
-                        const url = new URL(item.name);
-                        const category = url.pathname.endsWith('wordcraft_bg.wasm')
-                          ? 'wasm'
-                          : url.pathname.endsWith('/office/session')
-                            ? 'session'
-                            : url.pathname.endsWith('/wordcraft/index.html')
-                              ? 'launcher'
-                              : url.pathname.startsWith('/wopi/files/')
-                                ? url.pathname.endsWith('/contents')
-                                  ? 'docx'
-                                  : 'wopi'
-                                : null;
-                        return category
-                          ? [
-                              {
-                                category,
-                                start: Math.round(
-                                  source.timeOrigin -
-                                    performance.timeOrigin +
-                                    item.startTime -
-                                    start,
-                                ),
-                                end: Math.round(
-                                  source.timeOrigin -
-                                    performance.timeOrigin +
-                                    item.responseEnd -
-                                    start,
-                                ),
-                              },
-                            ]
-                          : [];
-                      });
-                  return {
-                    openAt: performance.timeOrigin + start,
-                    firstEdit: Math.round(performance.now() - start),
-                    ...marks(performance, [
-                      'workspace-mounted',
-                      'workspace-painted',
-                      'Frame_Ready',
-                      'Document_Loaded',
-                      'layout',
-                    ]),
-                    iframeStart: clock
-                      ? Math.round(clock.timeOrigin - performance.timeOrigin - start)
-                      : null,
-                    ...(clock ? marks(clock, ['wasm-stream-start', 'wasm-stream-end']) : {}),
-                    requests: [...resources(performance), ...(clock ? resources(clock) : [])],
-                  };
-                });
-                await page.keyboard.type(token.slice(1));
-                const transfers = [...wasm.values()];
-                const targetIndex = phase === 'switch' ? 1 : 0;
-                // The typed text must be saved into the document that was opened, and only there.
-                await page.getByRole('button', { name: 'Save', exact: true }).click();
-                await expect
-                  .poll(async () => saved.has(documents[targetIndex]!.id), { timeout: 10_000 })
-                  .toBe(true);
-                const contents = async (id: string) =>
-                  (await (
-                    await JSZip.loadAsync(saved.get(id)!)
-                  )
-                    .file('word/document.xml')!
-                    .async('string')) ?? '';
-                if (!(await contents(documents[targetIndex]!.id)).includes(token))
-                  misdirected.push(`${run}:${phase}:missing`);
-                if (
-                  phase === 'switch' &&
-                  saved.has(documents[0]!.id) &&
-                  (await contents(documents[0]!.id)).includes(token)
-                )
-                  misdirected.push(`${run}:${phase}:wrong-document`);
-                if (transfers.length > 1) duplicates.push(`${run}:${phase}:${transfers.length}`);
-                const wasmBytes = transfers.reduce(
-                  (sum, item) => sum + (item.cached ? 0 : item.bytes),
-                  0,
-                );
-                samples.push({ phase, firstEdit: times.firstEdit, wasmBytes });
-                console.log(
-                  JSON.stringify({
-                    run,
-                    profile: profile.name,
-                    phase,
-                    wasmBytes,
-                    transfers,
-                    serverLock: locks.map(({ startTime, endTime }) => ({
-                      start: Math.round(startTime - openAt),
-                      end: Math.round(endTime - openAt),
-                    })),
-                    ...times,
-                  }),
-                );
-              } catch {
-                // Keep the output limited to metrics and fixed labels.
-                failures[phase] = (failures[phase] ?? 0) + 1;
-                console.log(
-                  JSON.stringify({
-                    run,
-                    profile: profile.name,
-                    phase,
-                    failure: step,
-                    listedDocuments: await page.locator('.dl-doc-list-item').count(),
-                    toolsOpen: await page
-                      .getByRole('complementary', { name: 'Document tools' })
-                      .count(),
-                  }),
-                );
-                break;
-              }
-            }
-          } finally {
-            await context.close();
+            // Real reopens are further apart than Chromium's 5 s default preflight cache.
+            await page.waitForTimeout(5_500);
+            const token = `bench${run}x${index}${phase.replace('-', '')}`;
+            const sample = await measureOpen(
+              page,
+              network,
+              () =>
+                phase === 'cold' || phase === 'reopen'
+                  ? page.getByRole('link', { name: /Wordcraft benchmark/ }).click()
+                  : page.getByRole('link', { name: target.title, exact: true }).click(),
+              new RegExp(`/documents/${target.id}$`),
+              token[0]!,
+            );
+            await page.keyboard.type(token.slice(1));
+            // The typed text must be saved into the document that was opened, and only there.
+            await page.getByRole('button', { name: 'Save', exact: true }).click();
+            await expect.poll(() => saved.has(target.id), { timeout: 10_000 }).toBe(true);
+            const xml = await (
+              await JSZip.loadAsync(saved.get(target.id)!)
+            )
+              .file('word/document.xml')!
+              .async('string');
+            if (!xml.includes(token)) misdirected.push(`${run}:${phase}:missing`);
+            if (saved.size !== 1) misdirected.push(`${run}:${phase}:extra-save`);
+            await expect(page.locator('.dl-app-topbar-status')).toHaveText('saved');
+            (samples[phase] ??= []).push(sample);
+            console.log(JSON.stringify({ run, profile: profile.name, phase, ...sample }));
           }
         } finally {
+          await context.close();
           await rm(profilePath, { recursive: true, force: true });
         }
       }
@@ -461,29 +238,15 @@ for (const profile of profiles) {
       server.closeAllConnections();
       await closed;
     }
-    const summary = Object.fromEntries(
-      phases.map((phase) => {
-        const matching = samples.filter((sample) => sample.phase === phase);
-        const ordered = matching.map((sample) => sample.firstEdit).sort((a, b) => a - b);
-        const middle = Math.floor(ordered.length / 2);
-        return [
-          phase,
-          {
-            runs: matching.length,
-            failures: failures[phase] ?? 0,
-            median: ordered.length
-              ? (ordered[middle]! + ordered[Math.floor((ordered.length - 1) / 2)]!) / 2
-              : null,
-            slowest: ordered.at(-1) ?? null,
-            wasmBytes: matching.map((sample) => sample.wasmBytes),
-          },
-        ];
-      }),
-    );
+    const summary = Object.fromEntries(phases.map((p) => [p, summarize(samples[p] ?? [])]));
     console.log(JSON.stringify({ profile: profile.name, fixtureBytes, summary }));
     expect(misdirected).toEqual([]);
-    expect(duplicates).toEqual([]);
-    expect(samples.length).toBe(runs * phases.length);
+    for (const phase of phases) {
+      expect(samples[phase]).toHaveLength(runs);
+      expect(Math.max(...samples[phase]!.map((sample) => sample.wasmRequests))).toBeLessThanOrEqual(
+        1,
+      );
+    }
   });
 }
 
@@ -585,7 +348,7 @@ test.describe('Wordcraft startup behaviour', () => {
     async ({ page }) => {
       const wasm = await trackWasm(page);
       await page.goto('/projects');
-      await page.locator(`a[href="/projects/${projectId}"]`).click();
+      await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
       await ready(page);
       await typeAndSave(page, 'alphaToken');
       await expect.poll(() => api.saved.has(documents[0]!.id)).toBe(true);
@@ -611,11 +374,11 @@ test.describe('Wordcraft startup behaviour', () => {
   profileTest('a cached reopen does not download the WASM again', async ({ page }) => {
     const wasm = await trackWasm(page);
     await page.goto('/projects');
-    await page.locator(`a[href="/projects/${projectId}"]`).click();
+    await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
     await ready(page);
     expect(wasm.network()).toBe(1);
     await page.goto('/projects');
-    await page.locator(`a[href="/projects/${projectId}"]`).click();
+    await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
     await ready(page);
     expect(wasm.network()).toBe(1);
   });
@@ -633,7 +396,7 @@ test.describe('Wordcraft startup behaviour', () => {
       });
       const wasm = await trackWasm(page);
       await page.goto('/projects');
-      await page.locator(`a[href="/projects/${projectId}"]`).click();
+      await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
       await ready(page);
       expect(manifests).toEqual([]);
       expect(wasm.network()).toBe(1);
@@ -649,7 +412,7 @@ test.describe('Wordcraft startup behaviour', () => {
           manifests.push(request.url());
       });
       await page.goto('/projects');
-      await page.locator(`a[href="/projects/${projectId}"]`).click();
+      await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
       await ready(page);
       expect(manifests).toHaveLength(1);
     },
@@ -662,7 +425,7 @@ test.describe('Wordcraft startup behaviour', () => {
       return attempts === 1 ? route.abort('connectionreset') : route.continue();
     });
     await page.goto('/projects');
-    await page.locator(`a[href="/projects/${projectId}"]`).click();
+    await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
     await ready(page);
     expect(attempts).toBe(2);
     await expect(page.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
@@ -674,7 +437,7 @@ test.describe('Wordcraft startup behaviour', () => {
       const block = (route: import('@playwright/test').Route) => route.abort('connectionreset');
       await page.route('**/wordcraft/assets/*/wordcraft_bg.wasm', block);
       await page.goto('/projects');
-      await page.locator(`a[href="/projects/${projectId}"]`).click();
+      await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
       await expect(
         page.getByRole('alert').filter({ hasText: 'Wordcraft could not start' }),
       ).toBeVisible({
@@ -691,7 +454,7 @@ test.describe('Wordcraft startup behaviour', () => {
     'rapid navigation leaves only the visible document locked and usable',
     async ({ page }) => {
       await page.goto('/projects');
-      await page.locator(`a[href="/projects/${projectId}"]`).click();
+      await page.getByRole('link', { name: /Wordcraft benchmark/ }).click();
       const first = `/projects/${projectId}/documents/${documents[0]!.id}`;
       const second = `/projects/${projectId}/documents/${documents[1]!.id}`;
       await page.getByRole('button', { name: 'Documents', exact: true }).click();

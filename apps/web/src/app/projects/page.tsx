@@ -3,21 +3,14 @@
 import Link from 'next/link';
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import type { ProjectSummary as ProjectRow } from '@delayance/validation';
 import { apiFetch } from '@/lib/api';
+import { warmWordcraft } from '@/editor/wordcraft-warmup';
 import { BrandLogo } from '@/components/brand-logo';
 import { useAuth } from '@/lib/auth-context';
 import { UserMenu } from '@/components/user-menu';
 import { DashboardIcon, WorkspaceIllustration } from '@/components/dashboard-visuals';
 import './dashboard.css';
-
-interface ProjectRow {
-  id: string;
-  name: string;
-  description: string;
-  role: string;
-  updatedAt: string;
-  documentCount: number;
-}
 
 function formatRelative(iso: string) {
   const t = new Date(iso).getTime();
@@ -163,7 +156,14 @@ export default function ProjectsHomePage() {
             <ul className="dl-dashboard-project-list">
               {recentProjects.map((p) => (
                 <li key={p.id}>
-                  <Link href={`/projects/${p.id}`}>
+                  <Link
+                    href={
+                      p.defaultDocumentId
+                        ? `/projects/${p.id}/documents/${p.defaultDocumentId}`
+                        : `/projects/${p.id}`
+                    }
+                    onClick={p.defaultDocumentId ? warmWordcraft : undefined}
+                  >
                     <span className="dl-dashboard-icon">
                       <DashboardIcon name="folder" />
                     </span>

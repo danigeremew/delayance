@@ -184,10 +184,21 @@ export class OfficeService {
     };
   }
 
+  /** The version comes from the same row as the file key, and files are content-addressed. */
   async getFile(session: WopiSession) {
     const document = await this.requireDocument(session.projectId, session.documentId);
-    if (!document.fileKey) throw new NotFoundException('Office file has not been created');
-    return this.storage.getObjectBuffer(document.fileKey);
+    if (!document.fileKey || !document.fileHash)
+      throw new NotFoundException('Office file has not been created');
+    return {
+      file: await this.storage.getObjectBuffer(document.fileKey),
+      version: `${document.currentVersion}:${document.fileHash}`,
+    };
+  }
+
+  /** Read after a lock is held, so no other editor can change it before the caller uses it. */
+  async getVersion(session: WopiSession) {
+    const document = await this.requireDocument(session.projectId, session.documentId);
+    return `${document.currentVersion}:${document.fileHash}`;
   }
 
   async putFile(
