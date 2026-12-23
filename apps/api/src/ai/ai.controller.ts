@@ -147,8 +147,12 @@ export class AiController {
 
   @Get('projects/:projectId/documents/:documentId/ai/chats')
   @RequireProjectRoles('viewer')
-  listChats(@Param('projectId') projectId: string, @Param('documentId') documentId: string) {
-    return this.ai.listChats(projectId, documentId);
+  listChats(
+    @Param('projectId') projectId: string,
+    @Param('documentId') documentId: string,
+    @Req() req: { user: ProjectRequestUser },
+  ) {
+    return this.ai.listChats(projectId, documentId, req.user.userId);
   }
 
   @Post('projects/:projectId/documents/:documentId/ai/chats')
@@ -173,9 +177,11 @@ export class AiController {
     @Param('projectId') projectId: string,
     @Param('chatId') chatId: string,
     @Body(new ZodValidationPipe(updateChatSchema)) body: z.infer<typeof updateChatSchema>,
+    @Req() req: { user: ProjectRequestUser },
   ) {
     return this.ai.updateChat({
       projectId,
+      userId: req.user.userId,
       chatId,
       title: body.title,
       archive: body.archive,
@@ -331,15 +337,20 @@ export class AiController {
   list(
     @Param('projectId') projectId: string,
     @Param('documentId') documentId: string,
+    @Req() req: { user: ProjectRequestUser },
     @Query('chatId') chatId?: string,
   ) {
-    return this.ai.listProposals(projectId, documentId, chatId);
+    return this.ai.listProposals(projectId, documentId, req.user.userId, chatId);
   }
 
   @Get('projects/:projectId/ai/proposals/:proposalId')
   @RequireProjectRoles('viewer')
-  get(@Param('projectId') projectId: string, @Param('proposalId') proposalId: string) {
-    return this.ai.getProposal(projectId, proposalId);
+  get(
+    @Param('projectId') projectId: string,
+    @Param('proposalId') proposalId: string,
+    @Req() req: { user: ProjectRequestUser },
+  ) {
+    return this.ai.getProposal(projectId, proposalId, req.user.userId);
   }
 
   @Post('projects/:projectId/ai/proposals/:proposalId/accept')
@@ -359,7 +370,11 @@ export class AiController {
 
   @Post('projects/:projectId/ai/proposals/:proposalId/reject')
   @RequireProjectRoles('contributor')
-  reject(@Param('projectId') projectId: string, @Param('proposalId') proposalId: string) {
-    return this.ai.rejectProposal(projectId, proposalId);
+  reject(
+    @Param('projectId') projectId: string,
+    @Param('proposalId') proposalId: string,
+    @Req() req: { user: ProjectRequestUser },
+  ) {
+    return this.ai.rejectProposal(projectId, proposalId, req.user.userId);
   }
 }

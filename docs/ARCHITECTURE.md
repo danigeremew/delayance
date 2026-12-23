@@ -61,6 +61,8 @@ Pipeline: text proposal → revision/permission validation → preview → accep
 
 The Wordcraft sidebar uses the office AI endpoint, which extracts context from the current immutable DOCX and stores validated `office-text` revisions in proposal metadata. Ask/Review generate answers without revisions; Edit/Write capture the native caret or selection before generation and stage a highlighted preview in Wordcraft. A separate provisional session renders the text while the original session (including selection, revision and undo history) remains intact. Native ✓/✕ controls send origin-checked decisions to the host; no preview bytes can be saved. Acceptance authorizes through the API before restoring the original session and inserting the text once. Discard restores the original session without saving. The assistant stays mounted when hidden so it continues handling preview decisions. Acceptance verifies a user-scoped writable WOPI session and the original file hash/version before Wordcraft applies the revision to its validated native selection. Completion checks the newly saved DOCX before marking a proposal accepted. Legacy JSON operations are rejected for office-backed documents.
 
+Chats and proposals are private to their author: every list, read, change and acceptance filters on the creating user. Each office request sends the current saved document once, followed by the chat's earlier turns (with whether each proposal was accepted, discarded or not applied) and then the new instruction. Older turns are reduced to a list of requests.
+
 ### Deterministic document processing
 
 Numbering, TOC, cross-references, DOCX/PDF, version history, and validation are handled by normal program logic — never by AI.

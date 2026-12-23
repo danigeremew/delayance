@@ -560,6 +560,7 @@ export function AiPanel({
           chatId: string;
           proposal: Proposal;
           externalProviderWarning: string | null;
+          contextNotice?: string | null;
           validation: { ok: boolean; errors: string[] };
         }>(`/projects/${projectId}/documents/${documentId}/office/ai`, {
           method: 'POST',
@@ -572,7 +573,7 @@ export function AiPanel({
             selectedText: selection?.text ?? '',
           }),
         });
-        setWarning(result.externalProviderWarning);
+        setWarning(result.contextNotice ?? result.externalProviderWarning);
         if (!opts?.instruction) setInstruction('');
         setActiveChatId(result.chatId);
         await Promise.all([loadChats(), loadProposals(result.chatId)]);
@@ -1045,9 +1046,10 @@ export function AiPanel({
       {showSettings ? (
         <div className="dl-ai-settings">
           <p className="dl-ai-settings-description">
-            AI context: your prompt, saved document text, selection, and relevant project context
-            are sent to the configured Gemini service. Write and Edit appear as a preview in the
-            document; accepting a preview saves it. Ask and Review stay in this sidebar.
+            AI context: your prompt, earlier messages in this chat, saved document text, selection,
+            and relevant project context are sent to the configured Gemini service. Chats are
+            visible only to you. Write and Edit appear as a preview in the document; accepting a
+            preview saves it. Ask and Review stay in this sidebar.
           </p>
           <div className="dl-ai-settings-card">
             <div className="flex items-center justify-between">

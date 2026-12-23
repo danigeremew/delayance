@@ -1,5 +1,6 @@
 export * from './types';
-export { buildOfficeMessages } from './office';
+export { buildOfficeMessages, OFFICE_BUDGETS } from './office';
+export type { OfficeBlock, OfficeTurn } from './office';
 export { packContext, buildMessages, buildWriteStreamMessages } from './context';
 export { parseAiProposal, validateAiProposal, resolveDocumentOps } from './validate';
 export type { RoleForAi, ValidateAiProposalResult } from './validate';

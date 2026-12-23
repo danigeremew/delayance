@@ -44,7 +44,9 @@ function setup() {
       .fn()
       .mockResolvedValue({ adapter: { completeStructured }, model: 'gemini-3.8-flash' }),
     resolveIntent: vi.fn().mockResolvedValue({ mode: 'write', needsClarification: false }),
-    listChats: vi.fn().mockResolvedValue([{ id: 'chat' }]),
+    listChats: vi.fn().mockResolvedValue([{ id: 'chat', title: 'New chat' }]),
+    listProposals: vi.fn().mockResolvedValue([]),
+    touchChat: vi.fn().mockResolvedValue(undefined),
     createChat: vi.fn().mockResolvedValue({ id: 'chat' }),
     getProposal: vi.fn().mockResolvedValue(proposal),
   };
@@ -92,9 +94,13 @@ function setup() {
   };
 }
 
-beforeEach(() =>
-  extract.mockResolvedValue({ fileHash: hash, plainText: 'Text from saved Wordcraft DOCX' }),
-);
+const analysis = (text: string, fileHash = hash) => ({
+  fileHash,
+  plainText: text,
+  nodes: [{ kind: 'paragraph', text }],
+});
+
+beforeEach(() => extract.mockResolvedValue(analysis('Text from saved Wordcraft DOCX')));
 
 describe('Wordcraft AI', () => {
   it('uses saved DOCX text and keeps Write pending without mutating document records', async () => {
@@ -119,10 +125,7 @@ describe('Wordcraft AI', () => {
     fixture.ai.resolveIntent.mockImplementation(async () => {
       fixture.document.currentVersion = 4;
       fixture.document.fileHash = 'b'.repeat(64);
-      extract.mockResolvedValue({
-        fileHash: fixture.document.fileHash,
-        plainText: 'Latest saved text',
-      });
+      extract.mockResolvedValue(analysis('Latest saved text', fixture.document.fileHash));
       return { mode: 'write', needsClarification: false };
     });
     const result = await fixture.run('auto');
@@ -163,7 +166,7 @@ describe('Wordcraft AI', () => {
 
   it('rejects inconsistent snapshots and chats from other documents', async () => {
     const fixture = setup();
-    extract.mockResolvedValue({ fileHash: 'b'.repeat(64), plainText: 'Changed' });
+    extract.mockResolvedValue(analysis('Changed', 'b'.repeat(64)));
     await expect(fixture.run('write')).rejects.toThrow('document changed');
     fixture.ai.listChats.mockResolvedValue([]);
     await expect(
@@ -188,13 +191,47 @@ describe('Wordcraft AI', () => {
     fixture.revision.text = 'First part\nSecond\u2011part';
     fixture.document.currentVersion = 4;
     fixture.document.fileHash = 'b'.repeat(64);
-    extract.mockResolvedValue({
-      fileHash: fixture.document.fileHash,
-      plainText: 'Before First part\nSecond-part after',
-    });
+    extract.mockResolvedValue(
+      analysis('Before First part\nSecond-part after', fixture.document.fileHash),
+    );
     expect(
       await fixture.service.authorize('project', 'proposal', 'user', 'owner', 'token', true),
     ).toEqual({ ok: true });
+  });
+
+  it('sends earlier turns with their outcome and redrafts an unapplied draft', async () => {
+    const fixture = setup();
+    const row = (status: string, mode = 'write') => ({
+      mode,
+      status,
+      promptSummary: 'Draft an introduction',
+      answer: 'Drafted',
+      ops: [fixture.revision],
+    });
+    fixture.ai.listProposals.mockResolvedValue([row('rejected'), row('pending', 'auto')]);
+    fixture.ai.resolveIntent.mockResolvedValue({ mode: null, needsClarification: true });
+    const send = () =>
+      fixture.service.run('project', 'document', 'user', 'owner', {
+        mode: 'auto',
+        selectedText: '',
+        instruction: 'Make it shorter',
+        chatId: 'chat',
+      });
+    expect((await send()).resolvedMode).toBe('write');
+    expect(fixture.ai.listProposals).toHaveBeenCalledWith('project', 'document', 'user', 'chat');
+    const messages = fixture.completeStructured.mock.calls[0]?.[0];
+    expect(messages).toHaveLength(5);
+    expect(JSON.parse(messages[2].content)).toEqual({ instruction: 'Draft an introduction' });
+    expect(JSON.parse(messages[3].content)).toEqual({
+      answer: 'Drafted',
+      text: 'New draft',
+      outcome: 'discarded',
+    });
+    expect(JSON.parse(messages[4].content)).toMatchObject({ instruction: 'Make it shorter' });
+
+    // Once the draft is in the document, the target is ambiguous again.
+    fixture.ai.listProposals.mockResolvedValue([row('accepted')]);
+    expect(await send()).toMatchObject({ needsClarification: true });
   });
 
   it('requires the same user and a writable WOPI session before accepting', async () => {
@@ -231,14 +268,11 @@ describe('Wordcraft AI', () => {
     await expect(
       fixture.service.authorize('project', 'proposal', 'user', 'owner', 'token'),
     ).rejects.toThrow('Document changed');
-    extract.mockResolvedValue({
-      fileHash: fixture.document.fileHash,
-      plainText: 'Unrelated change',
-    });
+    extract.mockResolvedValue(analysis('Unrelated change', fixture.document.fileHash));
     await expect(
       fixture.service.authorize('project', 'proposal', 'user', 'owner', 'token', true),
     ).rejects.toThrow('does not contain');
-    extract.mockResolvedValue({ fileHash: fixture.document.fileHash, plainText: 'New draft' });
+    extract.mockResolvedValue(analysis('New draft', fixture.document.fileHash));
     expect(
       await fixture.service.authorize('project', 'proposal', 'user', 'owner', 'token', true),
     ).toEqual({ ok: true });

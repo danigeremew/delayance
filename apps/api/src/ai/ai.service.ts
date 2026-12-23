@@ -171,7 +171,8 @@ export class AiService {
     };
   }
 
-  async listChats(projectId: string, documentId: string) {
+  /** Chats and their replies are private to the person who started them. */
+  async listChats(projectId: string, documentId: string, userId: string) {
     await this.documents.get(projectId, documentId);
     const chats = await this.database.db
       .select()
@@ -180,6 +181,7 @@ export class AiService {
         and(
           eq(aiChats.projectId, projectId),
           eq(aiChats.documentId, documentId),
+          eq(aiChats.createdBy, userId),
           isNull(aiChats.archivedAt),
         ),
       )
@@ -213,14 +215,31 @@ export class AiService {
     return chat;
   }
 
+  /** Keeps the list ordered by use and names a new chat after its first request. */
+  async touchChat(chat: { id: string; title: string }, instruction: string) {
+    const isDefaultTitle = chat.title === 'New chat' || chat.title === 'Earlier conversations';
+    await this.database.db
+      .update(aiChats)
+      .set({
+        updatedAt: new Date(),
+        ...(isDefaultTitle ? { title: titleFromInstruction(instruction) } : {}),
+      })
+      .where(eq(aiChats.id, chat.id));
+  }
+
   async updateChat(input: {
     projectId: string;
+    userId: string;
     chatId: string;
     title?: string;
     archive?: boolean;
   }) {
     const chat = await this.database.db.query.aiChats.findFirst({
-      where: and(eq(aiChats.id, input.chatId), eq(aiChats.projectId, input.projectId)),
+      where: and(
+        eq(aiChats.id, input.chatId),
+        eq(aiChats.projectId, input.projectId),
+        eq(aiChats.createdBy, input.userId),
+      ),
     });
     if (!chat) throw new NotFoundException('Chat not found');
 
@@ -249,17 +268,11 @@ export class AiService {
           eq(aiChats.id, input.chatId),
           eq(aiChats.projectId, input.projectId),
           eq(aiChats.documentId, input.documentId),
+          eq(aiChats.createdBy, input.userId),
         ),
       });
       if (!chat) throw new BadRequestException('Chat not found for this document');
-      const isDefaultTitle = chat.title === 'New chat' || chat.title === 'Earlier conversations';
-      await this.database.db
-        .update(aiChats)
-        .set({
-          updatedAt: new Date(),
-          ...(isDefaultTitle ? { title: titleFromInstruction(input.instruction) } : {}),
-        })
-        .where(eq(aiChats.id, chat.id));
+      await this.touchChat(chat, input.instruction);
       return chat.id;
     }
 
@@ -875,10 +888,11 @@ export class AiService {
     }
   }
 
-  async listProposals(projectId: string, documentId: string, chatId?: string) {
+  async listProposals(projectId: string, documentId: string, userId: string, chatId?: string) {
     const conditions = [
       eq(aiProposals.projectId, projectId),
       eq(aiProposals.documentId, documentId),
+      eq(aiProposals.createdBy, userId),
     ];
     if (chatId) conditions.push(eq(aiProposals.chatId, chatId));
 
@@ -889,9 +903,13 @@ export class AiService {
       .orderBy(asc(aiProposals.createdAt));
   }
 
-  async getProposal(projectId: string, proposalId: string) {
+  async getProposal(projectId: string, proposalId: string, userId: string) {
     const row = await this.database.db.query.aiProposals.findFirst({
-      where: and(eq(aiProposals.id, proposalId), eq(aiProposals.projectId, projectId)),
+      where: and(
+        eq(aiProposals.id, proposalId),
+        eq(aiProposals.projectId, projectId),
+        eq(aiProposals.createdBy, userId),
+      ),
     });
     if (!row) throw new NotFoundException('Proposal not found');
     return row;
@@ -904,7 +922,7 @@ export class AiService {
     role: ProjectRole;
   }) {
     if (!canEditContent(input.role)) throw new ForbiddenException();
-    const proposal = await this.getProposal(input.projectId, input.proposalId);
+    const proposal = await this.getProposal(input.projectId, input.proposalId, input.userId);
     if (proposal.status !== 'pending') {
       throw new BadRequestException('Proposal already resolved');
     }
@@ -942,8 +960,8 @@ export class AiService {
     return { document: updated, proposalId: proposal.id };
   }
 
-  async rejectProposal(projectId: string, proposalId: string) {
-    const proposal = await this.getProposal(projectId, proposalId);
+  async rejectProposal(projectId: string, proposalId: string, userId: string) {
+    const proposal = await this.getProposal(projectId, proposalId, userId);
     if (proposal.status !== 'pending') {
       throw new BadRequestException('Proposal already resolved');
     }

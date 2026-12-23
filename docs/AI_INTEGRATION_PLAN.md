@@ -1,7 +1,8 @@
 # AI integration plan
 
-Status: step 1 implemented on 2026-12-23 (not yet tried against the live Gemini API); steps 2-5 are
-proposed. Written 2026-12-22.
+Status: steps 1 and 2 implemented on 2026-12-23 (not yet tried against the live Gemini API); steps
+3-5 are proposed. Step 2 uses fixed character budgets, lists older requests instead of storing a
+summary, and makes chats private to their author. Written 2026-12-22.
 
 Goal: the assistant works on the open document, remembers the conversation, and behaves the same
 whichever provider is configured. Gemini first, others added without touching document logic.
@@ -139,8 +140,8 @@ An OpenAI-compatible adapter covers OpenRouter, Ollama and similar services.
 ## 5. Risks
 
 - Chat history and document text go to whichever provider is selected. The settings text must name it.
-- Chats are visible to everyone who can view the project. Sending history makes that matter more; decide
-  whether chats should become private to their author.
+- Chats were visible to everyone who could view the project; since step 2 they are private to their
+  author.
 - Re-analysing existing documents adds one background job per document after deployment.
 - The paragraph change alters the Wordcraft overlay, so its full test suite must pass again.
 

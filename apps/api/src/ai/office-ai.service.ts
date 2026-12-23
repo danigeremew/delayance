@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { buildOfficeMessages } from '@delayance/ai-core';
+import { buildOfficeMessages, type OfficeTurn } from '@delayance/ai-core';
 import { extractDocumentAnalysis } from '@delayance/docx-engine';
 import { officeAiRequestSchema, officeTextRevisionSchema } from '@delayance/validation';
 import type { ProjectRole } from '@delayance/shared-types';
@@ -40,6 +40,21 @@ function comparable(text: string): string {
     .trim();
 }
 
+/** Stored replies of one chat as turns for the model, oldest first. */
+function chatHistory(rows: Awaited<ReturnType<AiService['listProposals']>>): OfficeTurn[] {
+  const outcomes = { pending: 'not applied', accepted: 'accepted', rejected: 'discarded' } as const;
+  return rows
+    .filter((row) => row.mode !== 'auto')
+    .map((row) => {
+      const revision = officeTextRevisionSchema.safeParse(row.ops[0]);
+      return {
+        instruction: row.promptSummary,
+        answer: row.answer ?? '',
+        ...(revision.success ? { text: revision.data.text, outcome: outcomes[row.status] } : {}),
+      };
+    });
+}
+
 @Injectable()
 export class OfficeAiService {
   constructor(
@@ -57,12 +72,32 @@ export class OfficeAiService {
     request: z.infer<typeof officeAiRequestSchema>,
   ) {
     await this.documents.get(projectId, documentId);
-    const classification =
+    const existing = request.chatId
+      ? (await this.ai.listChats(projectId, documentId, userId)).find(
+          (item) => item.id === request.chatId,
+        )
+      : null;
+    if (existing === undefined) throw new BadRequestException('Chat not found for this document');
+    const history = existing
+      ? chatHistory(await this.ai.listProposals(projectId, documentId, userId, existing.id))
+      : [];
+    let classification =
       request.mode === 'auto'
         ? request.preferredMode
           ? { mode: request.preferredMode, needsClarification: false }
           : await this.ai.resolveIntent(projectId, request.instruction, userId)
         : { mode: request.mode, needsClarification: false };
+    // "Make it shorter" after a draft that never reached the document means: draft it again.
+    const lastDraft = history.filter((turn) => turn.text).pop();
+    if (
+      request.mode === 'auto' &&
+      !request.preferredMode &&
+      !request.selectedText.trim() &&
+      lastDraft &&
+      lastDraft.outcome !== 'accepted' &&
+      (classification.needsClarification || classification.mode === 'edit')
+    )
+      classification = { mode: 'write', needsClarification: false };
     const mode = classification.mode;
     if (mode === 'review' && !roleAtLeast(role, 'reviewer'))
       throw new ForbiddenException('Reviewer role required');
@@ -72,15 +107,15 @@ export class OfficeAiService {
       throw new BadRequestException(
         'Select the text to edit in the document editor before sending the request.',
       );
-    const chat = request.chatId
-      ? (await this.ai.listChats(projectId, documentId)).find((item) => item.id === request.chatId)
-      : await this.ai.createChat({
-          projectId,
-          documentId,
-          userId,
-          title: request.instruction.slice(0, 60),
-        });
-    if (!chat) throw new BadRequestException('Chat not found for this document');
+    const chat =
+      existing ??
+      (await this.ai.createChat({
+        projectId,
+        documentId,
+        userId,
+        title: request.instruction.slice(0, 60),
+      }));
+    if (existing) await this.ai.touchChat(existing, request.instruction);
     if (!mode || classification.needsClarification) {
       const [proposal] = await this.database.db
         .insert(aiProposals)
@@ -125,21 +160,23 @@ export class OfficeAiService {
           eq(projectSources.outdated, false),
         ),
       );
+    const prompt = buildOfficeMessages({
+      mode,
+      instruction: request.instruction,
+      title: snapshot.title,
+      blocks: analysis.nodes,
+      selectedText: request.selectedText,
+      memory: memories.map((item) => `[${item.kind}] ${item.body}`),
+      sources: sources.map(
+        (item) => `[${item.id}] ${item.title}: ${item.textContent.slice(0, 1200)}`,
+      ),
+      history,
+    });
     const raw = await adapter
-      .completeStructured(
-        buildOfficeMessages({
-          mode,
-          instruction: request.instruction,
-          title: snapshot.title,
-          documentText: analysis.plainText,
-          selectedText: request.selectedText,
-          memory: memories.map((item) => `[${item.kind}] ${item.body}`),
-          sources: sources.map(
-            (item) => `[${item.id}] ${item.title}: ${item.textContent.slice(0, 1200)}`,
-          ),
-        }),
-        { model, schemaHint: '{"answer":"...","text":"...","citedSourceIds":[]}' },
-      )
+      .completeStructured(prompt.messages, {
+        model,
+        schemaHint: '{"answer":"...","text":"...","citedSourceIds":[]}',
+      })
       .catch((error: unknown) => {
         throw new BadRequestException(
           error instanceof Error ? error.message : 'Gemini request failed',
@@ -188,6 +225,9 @@ export class OfficeAiService {
       validation: { ok: true, errors: [] },
       // Normal provider context is disclosed in AI settings, not treated as a warning.
       externalProviderWarning: null,
+      contextNotice: prompt.partial
+        ? 'This document is too long to send whole. The AI saw its headings and the parts closest to your request.'
+        : null,
     };
   }
 
@@ -200,7 +240,7 @@ export class OfficeAiService {
     complete = false,
   ) {
     if (!canEditContent(role)) throw new ForbiddenException('Contributor role required');
-    const proposal = await this.ai.getProposal(projectId, proposalId);
+    const proposal = await this.ai.getProposal(projectId, proposalId, userId);
     if (proposal.status !== 'pending' || proposal.ops.length !== 1)
       throw new BadRequestException('Proposal cannot be applied');
     const parsed = officeTextRevisionSchema.safeParse(proposal.ops[0]);
