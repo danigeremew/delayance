@@ -63,6 +63,8 @@ The Wordcraft sidebar uses the office AI endpoint, which extracts context from t
 
 Chats and proposals are private to their author: every list, read, change and acceptance filters on the creating user. Each office request sends the current saved document once, followed by the chat's earlier turns (with whether each proposal was accepted, discarded or not applied) and then the new instruction. Older turns are reduced to a list of requests.
 
+In Auto mode one structured reply states the action (answer, edit, write, review or a clarifying question); the API offers only the actions the user's role allows and checks the result again. Paragraphs are numbered in the prompt. An edit with nothing selected names one contiguous run of them, the API stores their exact text and which repeat it is, and the editor selects that passage before showing the usual preview.
+
 ### Deterministic document processing
 
 Numbering, TOC, cross-references, DOCX/PDF, version history, and validation are handled by normal program logic — never by AI.

@@ -6,7 +6,8 @@ import {
 } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { buildOfficeMessages, type OfficeTurn } from '@delayance/ai-core';
+import { buildOfficeMessages, type OfficeAction, type OfficeTurn } from '@delayance/ai-core';
+import type { DocumentAnalysis } from '@delayance/document-model';
 import { extractDocumentAnalysis } from '@delayance/docx-engine';
 import { officeAiRequestSchema, officeTextRevisionSchema } from '@delayance/validation';
 import type { ProjectRole } from '@delayance/shared-types';
@@ -18,6 +19,10 @@ import { canEditContent, roleAtLeast } from '../rbac/roles';
 import { AiService } from './ai.service';
 
 const replySchema = z.object({
+  action: z.enum(['answer', 'edit', 'write', 'review', 'clarify']).optional(),
+  target: z
+    .object({ from: z.number().int().positive(), to: z.number().int().positive() })
+    .nullish(),
   answer: z.string().max(100000).default(''),
   text: z.string().max(100000).default(''),
   citedSourceIds: z.array(z.string().uuid()).max(100).default([]),
@@ -38,6 +43,35 @@ function comparable(text: string): string {
     .replace(/\u2011/g, '-')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** Ignores what Wordcraft and the DOCX reader may write differently. */
+const passageKey = (text: string) => text.replace(/[\s\u00ad\ufffc]/g, '').replace(/\u2011/g, '-');
+
+/** The exact paragraphs an edit names, and which of their repeats in the document they are. */
+function passageAt(nodes: DocumentAnalysis['nodes'], target: { from: number; to: number }) {
+  const chosen = nodes.slice(target.from - 1, target.to);
+  const isBody = chosen.every((node) => node.kind === 'paragraph');
+  const isOneHeading = chosen.length === 1 && chosen[0]!.kind === 'heading';
+  if (
+    target.to < target.from ||
+    target.to > nodes.length ||
+    chosen.length > 200 ||
+    !(isBody || isOneHeading)
+  )
+    return null;
+  const wanted = chosen.map((node) => passageKey(node.text));
+  let occurrence = 1;
+  for (let start = 0; start < target.from - 1; start++) {
+    if (
+      wanted.every((key, offset) => {
+        const node = nodes[start + offset];
+        return node && node.kind !== 'table' && passageKey(node.text) === key;
+      })
+    )
+      occurrence++;
+  }
+  return { paragraphs: chosen.map((node) => node.text), occurrence };
 }
 
 /** Stored replies of one chat as turns for the model, oldest first. */
@@ -81,32 +115,24 @@ export class OfficeAiService {
     const history = existing
       ? chatHistory(await this.ai.listProposals(projectId, documentId, userId, existing.id))
       : [];
-    let classification =
-      request.mode === 'auto'
-        ? request.preferredMode
-          ? { mode: request.preferredMode, needsClarification: false }
-          : await this.ai.resolveIntent(projectId, request.instruction, userId)
-        : { mode: request.mode, needsClarification: false };
-    // "Make it shorter" after a draft that never reached the document means: draft it again.
-    const lastDraft = history.filter((turn) => turn.text).pop();
-    if (
-      request.mode === 'auto' &&
-      !request.preferredMode &&
-      !request.selectedText.trim() &&
-      lastDraft &&
-      lastDraft.outcome !== 'accepted' &&
-      (classification.needsClarification || classification.mode === 'edit')
-    )
-      classification = { mode: 'write', needsClarification: false };
-    const mode = classification.mode;
+    // An explicit mode wins. In Auto the model's reply states the action.
+    const mode = request.mode === 'auto' ? (request.preferredMode ?? 'auto') : request.mode;
     if (mode === 'review' && !roleAtLeast(role, 'reviewer'))
       throw new ForbiddenException('Reviewer role required');
     if ((mode === 'edit' || mode === 'write') && !canEditContent(role))
       throw new ForbiddenException('Contributor role required');
-    if (mode === 'edit' && !request.selectedText.trim())
-      throw new BadRequestException(
-        'Select the text to edit in the document editor before sending the request.',
-      );
+    const allowed: OfficeAction[] = {
+      ask: ['answer' as const],
+      review: ['review' as const],
+      write: ['write' as const],
+      edit: ['edit' as const, 'clarify' as const],
+      auto: [
+        'answer' as const,
+        ...(roleAtLeast(role, 'reviewer') ? ['review' as const] : []),
+        ...(canEditContent(role) ? ['edit' as const, 'write' as const] : []),
+        'clarify' as const,
+      ],
+    }[mode];
     const chat =
       existing ??
       (await this.ai.createChat({
@@ -116,30 +142,6 @@ export class OfficeAiService {
         title: request.instruction.slice(0, 60),
       }));
     if (existing) await this.ai.touchChat(existing, request.instruction);
-    if (!mode || classification.needsClarification) {
-      const [proposal] = await this.database.db
-        .insert(aiProposals)
-        .values({
-          projectId,
-          documentId,
-          chatId: chat.id,
-          mode: 'auto',
-          provider: 'auto',
-          model: 'intent',
-          promptSummary: request.instruction,
-          answer: 'Should I edit selected text or write new content?',
-          createdBy: userId,
-        })
-        .returning();
-      return {
-        proposal,
-        chatId: chat.id,
-        applied: false,
-        needsClarification: true,
-        validation: { ok: true, errors: [] },
-        externalProviderWarning: null,
-      };
-    }
     const { adapter, model } = await this.ai.resolveProvider(projectId, userId);
     const snapshot = await this.office.download(projectId, documentId);
     const { file } = snapshot;
@@ -162,6 +164,7 @@ export class OfficeAiService {
       );
     const prompt = buildOfficeMessages({
       mode,
+      allowed,
       instruction: request.instruction,
       title: snapshot.title,
       blocks: analysis.nodes,
@@ -175,7 +178,8 @@ export class OfficeAiService {
     const raw = await adapter
       .completeStructured(prompt.messages, {
         model,
-        schemaHint: '{"answer":"...","text":"...","citedSourceIds":[]}',
+        schemaHint:
+          '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
       })
       .catch((error: unknown) => {
         throw new BadRequestException(
@@ -186,14 +190,36 @@ export class OfficeAiService {
     if (!parsed.success)
       throw new BadRequestException('Gemini returned an invalid text proposal. Retry the request.');
     const reply = parsed.data;
-    const editing = mode === 'write' || mode === 'edit';
+    // Only Auto and Edit leave the model a choice; other modes are what the user picked.
+    const action =
+      allowed.length === 1 ? allowed[0] : (reply.action ?? (mode === 'edit' ? 'edit' : undefined));
+    if (!action) throw new BadRequestException('Gemini did not say what to do. Retry the request.');
+    if (!allowed.includes(action))
+      throw new ForbiddenException('Your role does not allow that change to this document.');
+    const resolved = action === 'answer' || action === 'clarify' ? 'ask' : action;
+    const editing = action === 'write' || action === 'edit';
     if (editing && !reply.text.trim())
       throw new BadRequestException('Gemini returned no proposed text. Retry the request.');
+    const selected = request.selectedText.trim() ? request.selectedText : '';
+    if (action === 'write' && selected)
+      throw new BadRequestException(
+        'Place the cursor without selecting text to add new content, then retry.',
+      );
+    const passage =
+      action === 'edit' && !selected && reply.target
+        ? passageAt(analysis.nodes, reply.target)
+        : null;
+    const originalText = action === 'edit' ? selected || passage?.paragraphs.join('\n') : '';
+    if (originalText === undefined || originalText.length > 50000)
+      throw new BadRequestException(
+        'The AI could not pin down the passage to change. Select it in the document and retry.',
+      );
     const revision = editing
       ? officeTextRevisionSchema.parse({
           type: 'office-text',
-          action: mode === 'edit' ? 'replace' : 'insert',
-          originalText: mode === 'edit' ? request.selectedText : '',
+          action: action === 'edit' ? 'replace' : 'insert',
+          originalText,
+          ...(passage ? { passage } : {}),
           text: paragraphs(reply.text),
           fileHash: analysis.fileHash,
           version: snapshot.version,
@@ -206,7 +232,7 @@ export class OfficeAiService {
         projectId,
         documentId,
         chatId: chat.id,
-        mode,
+        mode: resolved,
         model,
         provider: 'gemini',
         promptSummary: request.instruction,
@@ -220,7 +246,7 @@ export class OfficeAiService {
     return {
       proposal,
       chatId: chat.id,
-      resolvedMode: mode,
+      resolvedMode: resolved,
       applied: false,
       validation: { ok: true, errors: [] },
       // Normal provider context is disclosed in AI settings, not treated as a warning.

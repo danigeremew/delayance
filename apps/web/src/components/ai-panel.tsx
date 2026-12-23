@@ -30,7 +30,17 @@ interface OfficeRevision {
   action: 'insert' | 'replace';
   originalText: string;
   text: string;
+  passage?: { paragraphs: string[]; occurrence: number };
 }
+function isPassage(value: unknown): value is NonNullable<OfficeRevision['passage']> {
+  const row = value as { paragraphs?: unknown; occurrence?: unknown } | null | undefined;
+  return (
+    Array.isArray(row?.paragraphs) &&
+    row.paragraphs.every((item) => typeof item === 'string') &&
+    typeof row.occurrence === 'number'
+  );
+}
+
 function officeRevision(value: unknown): OfficeRevision | null {
   if (!value || typeof value !== 'object') return null;
   const row = value as Record<string, unknown>;
@@ -38,7 +48,13 @@ function officeRevision(value: unknown): OfficeRevision | null {
     (row.action === 'insert' || row.action === 'replace') &&
     typeof row.originalText === 'string' &&
     typeof row.text === 'string'
-    ? { type: 'office-text', action: row.action, originalText: row.originalText, text: row.text }
+    ? {
+        type: 'office-text',
+        action: row.action,
+        originalText: row.originalText,
+        text: row.text,
+        ...(isPassage(row.passage) ? { passage: row.passage } : {}),
+      }
     : null;
 }
 
@@ -584,9 +600,12 @@ export function AiPanel({
           result.proposal.status === 'pending' &&
           (result.proposal.mode === 'write' || result.proposal.mode === 'edit')
         ) {
+          const target = revision.passage
+            ? await editor.selectPassage(revision.passage)
+            : selection;
           await editor.previewProposal({
             id: result.proposal.id,
-            handle: selection.handle,
+            handle: target.handle,
             action: revision.action,
             text: revision.text,
           });
@@ -846,8 +865,14 @@ export function AiPanel({
       setError(null);
       const revision = officeRevision(proposal.ops[0]);
       if (!revision) return;
-      const selection = await editor.getSelection();
-      if (revision.action === 'replace' && selection.text !== revision.originalText)
+      const selection = revision.passage
+        ? await editor.selectPassage(revision.passage)
+        : await editor.getSelection();
+      if (
+        revision.action === 'replace' &&
+        !revision.passage &&
+        selection.text !== revision.originalText
+      )
         throw new Error('Select the original text before previewing this edit.');
       await editor.previewProposal({
         id: proposal.id,

@@ -1,8 +1,9 @@
 # AI integration plan
 
-Status: steps 1 and 2 implemented on 2026-12-23 (not yet tried against the live Gemini API); steps
-3-5 are proposed. Step 2 uses fixed character budgets, lists older requests instead of storing a
-summary, and makes chats private to their author. Written 2026-12-22.
+Status: steps 1-3 implemented on 2026-12-23 (not yet tried against the live Gemini API); steps 4-5
+are proposed. Step 2 uses fixed character budgets, lists older requests instead of storing a summary,
+and makes chats private to their author. In step 3 the editor selects a passage by its paragraph text,
+and tables cannot be targeted.
 
 Goal: the assistant works on the open document, remembers the conversation, and behaves the same
 whichever provider is configured. Gemini first, others added without touching document logic.

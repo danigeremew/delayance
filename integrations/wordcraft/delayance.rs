@@ -266,20 +266,17 @@ impl Bridge {
                 self.selection = None;
                 Ok(json!({}))
             }
-            "selection" => {
-                let text = app.session.selected_text();
-                if text.encode_utf16().count() > 50_000 {
-                    return Err("Select less text before requesting an AI edit".into());
-                }
-                self.sequence = self.sequence.checked_add(1).unwrap_or(1);
-                let handle = self.sequence.to_string();
-                self.selection = Some(Captured {
-                    handle: handle.clone(),
-                    revision: app.session.rev(),
-                    document_id: app.session.document_id(),
-                    selection: app.session.sel.clone(),
-                });
-                Ok(json!({"text": text, "isCollapsed": app.session.sel.is_collapsed(), "handle": handle}))
+            "selection" => self.capture(app),
+            "select-passage" => {
+                let paragraphs = params
+                    .get("paragraphs")
+                    .and_then(Value::as_array)
+                    .filter(|list| !list.is_empty() && list.len() <= 200)
+                    .and_then(|list| list.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+                    .ok_or("Invalid passage")?;
+                let occurrence = params.get("occurrence").and_then(Value::as_u64).unwrap_or(1);
+                wordcraft_ui_egui::embedded::select_passage(app, &paragraphs, occurrence)?;
+                self.capture(app)
             }
             "replace" | "insert" => {
                 if !self.writable || self.saving.is_some() {
@@ -331,6 +328,23 @@ impl Bridge {
             }
             _ => Err("Unsupported editor request".into()),
         }
+    }
+
+    /// Remember the current range so a later preview can prove nothing moved.
+    fn capture(&mut self, app: &WordApp) -> Result<Value, String> {
+        let text = app.session.selected_text();
+        if text.encode_utf16().count() > 50_000 {
+            return Err("Select less text before requesting an AI edit".into());
+        }
+        self.sequence = self.sequence.checked_add(1).unwrap_or(1);
+        let handle = self.sequence.to_string();
+        self.selection = Some(Captured {
+            handle: handle.clone(),
+            revision: app.session.rev(),
+            document_id: app.session.document_id(),
+            selection: app.session.sel.clone(),
+        });
+        Ok(json!({"text": text, "isCollapsed": app.session.sel.is_collapsed(), "handle": handle}))
     }
 
     fn save(&mut self, app: &WordApp, bytes: &[u8]) -> Result<(), String> {

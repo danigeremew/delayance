@@ -73,6 +73,16 @@ describe('Wordcraft native-range bridge', () => {
     respond(null, false);
     await expect(applying).rejects.toThrow('Selection changed');
   });
+  it('selects an AI-chosen passage and returns its captured range', async () => {
+    const { adapter, respond, postMessage } = setup();
+    const selecting = adapter.selectPassage({ paragraphs: ['One', 'Two'], occurrence: 2 });
+    expect(JSON.parse(postMessage.mock.lastCall![0]).Values).toMatchObject({
+      method: 'select-passage',
+      params: { paragraphs: ['One', 'Two'], occurrence: 2 },
+    });
+    respond({ text: 'One\nTwo', handle: '3', isCollapsed: false });
+    expect(await selecting).toMatchObject({ handle: '3' });
+  });
   it('rejects malformed selections and pending requests on disposal', async () => {
     const { adapter, respond } = setup();
     const malformed = adapter.getSelection();

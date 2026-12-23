@@ -150,6 +150,15 @@ export const officeTextRevisionSchema = z
     type: z.literal('office-text'),
     action: z.enum(['insert', 'replace']),
     originalText: z.string().max(50000),
+    /** Paragraphs the AI chose to edit, when the user had not selected them. */
+    passage: z
+      .object({
+        paragraphs: z.array(z.string().max(50000)).min(1).max(200),
+        /** Which match to take when the same paragraphs appear more than once. */
+        occurrence: z.number().int().positive(),
+      })
+      .strict()
+      .optional(),
     text: z.string().min(1).max(100000),
     fileHash: z.string().regex(/^[a-f0-9]{64}$/),
     version: z.number().int().nonnegative(),

@@ -30,6 +30,8 @@ export interface EditorAdapter {
   getSessionToken(): string;
   getSelection(): Promise<EditorSelection>;
   getSelectedText(): Promise<string>;
+  /** Selects whole paragraphs by their text and returns the captured selection. */
+  selectPassage(passage: { paragraphs: string[]; occurrence: number }): Promise<EditorSelection>;
   replaceSelection(handle: string, text: string): Promise<void>;
   insertText(handle: string, text: string): Promise<void>;
   previewProposal(proposal: {

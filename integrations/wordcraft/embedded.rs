@@ -154,6 +154,56 @@ pub fn apply_text(session: &mut wordcraft_engine::Session, text: &str) -> Result
     result
 }
 
+/// Text as the DOCX reader sees it: no spacing, soft hyphens, object anchors or removed text.
+fn passage_key(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{ad}' | '\u{fffc}')).map(|c| if c == '\u{2011}' { '-' } else { c }).collect()
+}
+
+/// Select whole body paragraphs, in order, whose text matches `wanted`. Empty paragraphs are
+/// passed over, as the reader that numbered them does; anything that is not a paragraph ends a run.
+pub fn select_passage(app: &mut WordApp, wanted: &[String], occurrence: u64) -> Result<(), String> {
+    if app.embedded.as_ref().is_none_or(|e| e.preview.is_some()) {
+        return Err("Resolve the current preview first".into());
+    }
+    let wanted: Vec<String> = wanted.iter().map(|text| passage_key(text)).collect();
+    let rows: Vec<(usize, Option<String>)> = app
+        .session
+        .doc
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match block.as_para() {
+            Some(p) => {
+                let live: String = p.run_ranges().into_iter().filter(|(_, props)| props.del.is_none()).filter_map(|(range, _)| p.text.get(range)).collect();
+                let key = passage_key(&live);
+                (!key.is_empty()).then_some((index, Some(key)))
+            }
+            None => Some((index, None)),
+        })
+        .collect();
+    let nth = usize::try_from(occurrence.max(1) - 1).map_err(|_| "Invalid passage")?;
+    let found = rows
+        .windows(wanted.len().max(1))
+        .filter(|window| !wanted.is_empty() && window.iter().zip(&wanted).all(|((_, key), want)| key.as_ref() == Some(want)))
+        .nth(nth)
+        .ok_or("The passage the AI chose is no longer there. Select it and ask again")?;
+    let (Some((first, _)), Some((last, _))) = (found.first(), found.last()) else { return Err("Invalid passage".into()) };
+    let (first, last) = (*first, *last);
+    // Replacing a range removes what is anchored in it, which the AI never saw.
+    let mut end = 0;
+    for index in first..=last {
+        let p = app.session.doc.body.get(index).and_then(|block| block.as_para()).ok_or("The passage crosses a table. Select the text yourself")?;
+        if p.text.contains('\u{fffc}') || (index < last && p.section.is_some()) {
+            return Err("The passage holds an image, note or section break. Select the text yourself".into());
+        }
+        end = p.text.len();
+    }
+    app.session.close_typing();
+    app.session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(first, 0), focus: wordcraft_doc::Pos::body(last, end) };
+    app.canvas.scroll_to_caret = true;
+    Ok(())
+}
+
 pub fn stage_preview(app: &mut WordApp, id: String, text: String) -> Result<(), String> {
     if app.embedded.as_ref().is_none_or(|e| e.preview.is_some()) {
         return Err("Resolve the current preview first".into());
@@ -428,6 +478,24 @@ mod tests {
         assert_eq!(texts(&app), ["Original one", "two", "three"]);
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(texts(&app), ["Original"]);
+    }
+    #[test]
+    fn selects_the_named_paragraphs_and_replaces_only_them() {
+        let mut app = preview_app();
+        let texts = |app: &WordApp| app.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>();
+        app.run("select.all", json!({})).unwrap();
+        apply_text(&mut app.session, "Keep\nSame\n\nSame two\nMiddle\nSame\nSame two\nEnd").unwrap();
+        let passage = ["Same".to_string(), "Same  two".to_string()];
+        assert!(select_passage(&mut app, &passage, 3).is_err());
+        assert!(select_passage(&mut app, &["Absent".to_string()], 1).is_err());
+        select_passage(&mut app, &passage, 2).unwrap();
+        stage_preview(&mut app, "p".into(), "Rewritten".into()).unwrap();
+        assert!(select_passage(&mut app, &passage, 1).is_err());
+        resolve_preview(&mut app, "p", true).unwrap();
+        assert_eq!(texts(&app), ["Keep", "Same", "", "Same two", "Middle", "Rewritten", "End"]);
+        // The first match spans an empty paragraph, which goes with it.
+        select_passage(&mut app, &passage, 1).unwrap();
+        assert_eq!(app.session.selected_text(), "Same\n\nSame two");
     }
     #[test]
     fn standalone_has_no_host_reservations_or_theme() {

@@ -43,7 +43,6 @@ function setup() {
     resolveProvider: vi
       .fn()
       .mockResolvedValue({ adapter: { completeStructured }, model: 'gemini-3.8-flash' }),
-    resolveIntent: vi.fn().mockResolvedValue({ mode: 'write', needsClarification: false }),
     listChats: vi.fn().mockResolvedValue([{ id: 'chat', title: 'New chat' }]),
     listProposals: vi.fn().mockResolvedValue([]),
     touchChat: vi.fn().mockResolvedValue(undefined),
@@ -120,24 +119,88 @@ describe('Wordcraft AI', () => {
     expect(fixture.update).not.toHaveBeenCalled();
   });
 
-  it('uses a consistent file/version snapshot when autosave advances during intent classification', async () => {
+  it('takes the file and version from one snapshot, after the provider is resolved', async () => {
     const fixture = setup();
-    fixture.ai.resolveIntent.mockImplementation(async () => {
+    fixture.ai.resolveProvider.mockImplementation(async () => {
       fixture.document.currentVersion = 4;
       fixture.document.fileHash = 'b'.repeat(64);
       extract.mockResolvedValue(analysis('Latest saved text', fixture.document.fileHash));
-      return { mode: 'write', needsClarification: false };
+      return {
+        adapter: { completeStructured: fixture.completeStructured },
+        model: 'gemini-3.8-flash',
+      };
     });
-    const result = await fixture.run('auto');
+    const result = await fixture.run('write');
     expect(result.proposal).toMatchObject({ ops: [{ version: 4, fileHash: 'b'.repeat(64) }] });
     expect(fixture.completeStructured.mock.calls[0]?.[0][1].content).toContain('Latest saved text');
   });
 
-  it('previews original and replacement text for Edit and requires a selection', async () => {
+  it('replaces the selection when there is one', async () => {
     const fixture = setup();
-    await expect(fixture.run('edit')).rejects.toThrow('Select the text');
     expect((await fixture.run('edit', 'owner', 'Original selection')).proposal).toMatchObject({
+      mode: 'edit',
       ops: [{ action: 'replace', originalText: 'Original selection' }],
+    });
+  });
+
+  const document = (...rows: [string, string][]) => ({
+    fileHash: hash,
+    plainText: rows.map(([, text]) => text).join('\n'),
+    nodes: rows.map(([kind, text]) => ({ kind, text })),
+  });
+  const report = document(
+    ['heading', 'Summary'],
+    ['paragraph', 'Repeated line'],
+    ['paragraph', 'Second line'],
+    ['table', 'a | b'],
+    ['paragraph', 'Repeated line'],
+    ['paragraph', 'Second line'],
+  );
+
+  it('edits the paragraphs the model names when nothing is selected', async () => {
+    const fixture = setup();
+    extract.mockResolvedValue(report);
+    fixture.completeStructured.mockResolvedValue({
+      action: 'edit',
+      target: { from: 5, to: 6 },
+      text: 'Shorter line',
+    });
+    expect(await fixture.run('auto')).toMatchObject({
+      resolvedMode: 'edit',
+      proposal: {
+        mode: 'edit',
+        ops: [
+          {
+            action: 'replace',
+            originalText: 'Repeated line\nSecond line',
+            passage: { paragraphs: ['Repeated line', 'Second line'], occurrence: 2 },
+          },
+        ],
+      },
+    });
+    expect(fixture.completeStructured).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['nothing', undefined],
+    ['a table', { from: 3, to: 5 }],
+    ['a heading with its body', { from: 1, to: 2 }],
+    ['paragraphs that do not exist', { from: 6, to: 9 }],
+    ['a backwards range', { from: 3, to: 2 }],
+  ])('refuses an edit that names %s', async (_, target) => {
+    const fixture = setup();
+    extract.mockResolvedValue(report);
+    fixture.completeStructured.mockResolvedValue({ action: 'edit', target, text: 'New' });
+    await expect(fixture.run('edit')).rejects.toThrow('could not pin down');
+    expect(fixture.insert).not.toHaveBeenCalled();
+  });
+
+  it('shows the model’s question instead of guessing', async () => {
+    const fixture = setup();
+    fixture.completeStructured.mockResolvedValue({ action: 'clarify', answer: 'Which part?' });
+    expect(await fixture.run('auto')).toMatchObject({
+      resolvedMode: 'ask',
+      proposal: { mode: 'ask', answer: 'Which part?', ops: [] },
     });
   });
 
@@ -145,12 +208,24 @@ describe('Wordcraft AI', () => {
     expect((await setup().run(mode)).proposal).toMatchObject({ ops: [] });
   });
 
-  it('enforces permissions after Auto resolves to a mutation or review', async () => {
+  it('checks the role against the action the model returns', async () => {
     const fixture = setup();
-    await expect(fixture.run('auto', 'viewer')).rejects.toThrow('Contributor');
-    fixture.ai.resolveIntent.mockResolvedValue({ mode: 'review', needsClarification: false });
-    await expect(fixture.run('auto', 'viewer')).rejects.toThrow('Reviewer');
-    expect(fixture.completeStructured).not.toHaveBeenCalled();
+    fixture.completeStructured.mockResolvedValue({ action: 'write', text: 'New' });
+    await expect(fixture.run('auto', 'viewer')).rejects.toThrow('role does not allow');
+    fixture.completeStructured.mockResolvedValue({ action: 'review', answer: 'Findings' });
+    await expect(fixture.run('auto', 'viewer')).rejects.toThrow('role does not allow');
+    expect(fixture.insert).not.toHaveBeenCalled();
+    await expect(fixture.run('write', 'viewer')).rejects.toThrow('Contributor');
+    // An explicit Ask stays an answer even if the model tries to write.
+    fixture.completeStructured.mockResolvedValue({ action: 'write', text: 'New' });
+    expect((await fixture.run('ask', 'viewer')).proposal).toMatchObject({ mode: 'ask', ops: [] });
+  });
+
+  it('needs an action in Auto and will not write over a selection', async () => {
+    const fixture = setup();
+    await expect(fixture.run('auto')).rejects.toThrow('did not say what to do');
+    fixture.completeStructured.mockResolvedValue({ action: 'write', text: 'New' });
+    await expect(fixture.run('auto', 'owner', 'Selected')).rejects.toThrow('without selecting');
   });
 
   it('rejects malformed provider output and surfaces safe provider errors', async () => {
@@ -199,7 +274,7 @@ describe('Wordcraft AI', () => {
     ).toEqual({ ok: true });
   });
 
-  it('sends earlier turns with their outcome and redrafts an unapplied draft', async () => {
+  it('sends earlier turns with their outcome', async () => {
     const fixture = setup();
     const row = (status: string, mode = 'write') => ({
       mode,
@@ -209,15 +284,12 @@ describe('Wordcraft AI', () => {
       ops: [fixture.revision],
     });
     fixture.ai.listProposals.mockResolvedValue([row('rejected'), row('pending', 'auto')]);
-    fixture.ai.resolveIntent.mockResolvedValue({ mode: null, needsClarification: true });
-    const send = () =>
-      fixture.service.run('project', 'document', 'user', 'owner', {
-        mode: 'auto',
-        selectedText: '',
-        instruction: 'Make it shorter',
-        chatId: 'chat',
-      });
-    expect((await send()).resolvedMode).toBe('write');
+    await fixture.service.run('project', 'document', 'user', 'owner', {
+      mode: 'write',
+      selectedText: '',
+      instruction: 'Make it shorter',
+      chatId: 'chat',
+    });
     expect(fixture.ai.listProposals).toHaveBeenCalledWith('project', 'document', 'user', 'chat');
     const messages = fixture.completeStructured.mock.calls[0]?.[0];
     expect(messages).toHaveLength(5);
@@ -228,10 +300,6 @@ describe('Wordcraft AI', () => {
       outcome: 'discarded',
     });
     expect(JSON.parse(messages[4].content)).toMatchObject({ instruction: 'Make it shorter' });
-
-    // Once the draft is in the document, the target is ambiguous again.
-    fixture.ai.listProposals.mockResolvedValue([row('accepted')]);
-    expect(await send()).toMatchObject({ needsClarification: true });
   });
 
   it('requires the same user and a writable WOPI session before accepting', async () => {

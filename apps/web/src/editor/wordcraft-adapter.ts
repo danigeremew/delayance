@@ -82,6 +82,18 @@ export class WordcraftEditorAdapter implements EditorAdapter {
   async getSelection(): Promise<EditorSelection> {
     return wordcraftSelectionSchema.parse(await this.request('selection'));
   }
+  async selectPassage(passage: { paragraphs: string[]; occurrence: number }) {
+    try {
+      return wordcraftSelectionSchema.parse(await this.request('select-passage', passage));
+    } catch (cause) {
+      if (cause instanceof Error && cause.message === 'Unsupported editor request') {
+        throw new Error(
+          'Rebuild Wordcraft with pnpm wordcraft:build, then reopen this document to preview AI text.',
+        );
+      }
+      throw cause;
+    }
+  }
   async replaceSelection(handle: string, text: string) {
     await this.request('replace', { handle, text });
     // Native dirty notifications arrive on the next render tick, after this reply.

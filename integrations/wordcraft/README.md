@@ -167,6 +167,8 @@ a release beacon. A persistent conflict opens the saved DOCX in native read-only
 
 ### Inline AI text previews
 
+`select-passage` takes the paragraph texts an AI edit named and which match to use, selects those whole body paragraphs and returns a captured handle like `selection`. It refuses a passage that no longer matches, crosses a table, or holds an image, note or section break.
+
 `preview` takes the validated captured handle, proposal ID, text and insert/replace action. It rejects a moved selection or changed revision. The native editor clones the document into a provisional read-only session, highlights the proposed range using native page geometry, and positions ✓/✕ controls alongside its first visible line. Their measured bounds are included in layout messages. `Delayance_PreviewDecision` contains only a proposal ID and accept/reject decision; the host validates origin, source and payload before acting.
 
 The original Session remains intact, including its undo history. Native editing commands and all WOPI/native export paths are blocked during preview. `preview-discard` restores it without writes. After explicit acceptance and API authorization, `preview-commit` restores it and applies one native plain-text paste, so each line is its own paragraph; repeated commits fail. Typing preferences cannot change the replacement range. The host then saves and verifies completion, remembering that insertion succeeded so retries never paste again. Closing the assistant panel preserves its controller; reloading the document discards any unaccepted preview.

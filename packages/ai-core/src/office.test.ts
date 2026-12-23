@@ -4,6 +4,7 @@ import { buildOfficeMessages, OFFICE_BUDGETS, type OfficeBlock } from './office'
 const build = (input: Partial<Parameters<typeof buildOfficeMessages>[0]> = {}) =>
   buildOfficeMessages({
     mode: 'ask',
+    allowed: ['answer'],
     instruction: 'What is this?',
     title: 'Report',
     blocks: [{ kind: 'paragraph', text: 'Body text' }],
@@ -36,6 +37,25 @@ describe('buildOfficeMessages', () => {
     expect(JSON.parse(messages.at(-1)!.content)).toMatchObject({ instruction: 'What is this?' });
   });
 
+  it('numbers paragraphs, not tables, and describes only the allowed actions', () => {
+    const { messages } = build({
+      mode: 'auto',
+      allowed: ['answer', 'edit'],
+      blocks: [
+        { kind: 'heading', level: 1, text: 'Title' },
+        { kind: 'table', text: 'a | b' },
+        { kind: 'paragraph', text: 'Body' },
+      ],
+    });
+    expect(JSON.parse(messages[1]!.content).document).toBe('[1] Title\n[table] a | b\n[3] Body');
+    const request = JSON.parse(messages.at(-1)!.content);
+    expect(request.actions.map((action: string) => action.split(':')[0])).toEqual([
+      'answer',
+      'edit',
+    ]);
+    expect(request.actions[1]).toContain('set target');
+  });
+
   it('shortens old turns to a list and always keeps the latest', () => {
     const big = 'x'.repeat(OFFICE_BUDGETS.history);
     const { messages } = build({
@@ -64,7 +84,7 @@ describe('buildOfficeMessages', () => {
     const { document } = JSON.parse(messages[1]!.content);
     expect(partial).toBe(true);
     expect(document.length).toBeLessThan(OFFICE_BUDGETS.document + 1_000);
-    for (const part of ['## Section 180', 'The chosen sentence', 'quarterly revenue', '[…]'])
+    for (const part of ['## [361] Section 180', 'The chosen sentence', 'quarterly revenue', '[…]'])
       expect(document).toContain(part);
     expect(document).toContain('marker199end');
   });
