@@ -52,7 +52,8 @@ describe('GeminiAdapter', () => {
   it.each([
     [{ candidates: [{ content: { parts: [{ text: 42 }] } }] }, 'Invalid Gemini response'],
     [{ promptFeedback: { blockReason: 'SAFETY' } }, 'blocked'],
-    [{ candidates: [{ finishReason: 'MAX_TOKENS' }] }, 'did not complete'],
+    [{ candidates: [{ finishReason: 'MAX_TOKENS' }] }, 'reply limit'],
+    [{ candidates: [{ finishReason: 'RECITATION' }] }, 'stopped before finishing'],
     [{}, 'no text'],
   ])('rejects malformed, blocked, incomplete or empty results', async (body, error) => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(body)));
@@ -76,6 +77,25 @@ describe('GeminiAdapter', () => {
     );
     await expect(new GeminiAdapter('key').complete(messages, options)).rejects.not.toThrow(
       'private document',
+    );
+  });
+
+  it('names a rejected key and a timeout, which Gemini reports indirectly', async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        Response.json(
+          { error: { message: 'private', details: [{ reason: 'API_KEY_INVALID' }] } },
+          { status: 400 },
+        ),
+      );
+    vi.stubGlobal('fetch', fetch);
+    await expect(new GeminiAdapter('key').complete(messages, options)).rejects.toThrow(
+      'API key is invalid',
+    );
+    fetch.mockRejectedValue(new DOMException('aborted', 'TimeoutError'));
+    await expect(new GeminiAdapter('key').complete(messages, options)).rejects.toThrow(
+      'took too long',
     );
   });
 

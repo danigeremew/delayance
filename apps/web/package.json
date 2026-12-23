@@ -24,6 +24,7 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
+    "@delayance/docx-engine": "workspace:*",
     "@delayance/eslint-config": "workspace:*",
     "@delayance/typescript-config": "workspace:*",
     "@playwright/test": "^1.52.0",

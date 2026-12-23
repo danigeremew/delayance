@@ -176,6 +176,27 @@ describe('Wordcraft AI', () => {
     ).rejects.toThrow('Chat not found');
   });
 
+  it('keeps one line per paragraph and confirms multi-paragraph text once saved', async () => {
+    const fixture = setup();
+    fixture.completeStructured.mockResolvedValue({
+      answer: 'Draft',
+      text: '\r\nFirst part\r\n\r\nSecond\u2011part\n',
+    });
+    expect((await fixture.run('write')).proposal).toMatchObject({
+      ops: [{ text: 'First part\nSecond\u2011part' }],
+    });
+    fixture.revision.text = 'First part\nSecond\u2011part';
+    fixture.document.currentVersion = 4;
+    fixture.document.fileHash = 'b'.repeat(64);
+    extract.mockResolvedValue({
+      fileHash: fixture.document.fileHash,
+      plainText: 'Before First part\nSecond-part after',
+    });
+    expect(
+      await fixture.service.authorize('project', 'proposal', 'user', 'owner', 'token', true),
+    ).toEqual({ ok: true });
+  });
+
   it('requires the same user and a writable WOPI session before accepting', async () => {
     const fixture = setup();
     fixture.sessionForToken.mockResolvedValue({

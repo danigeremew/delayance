@@ -799,7 +799,12 @@ export function AiPanel({
       await loadProposals(activeChatId);
       onAccepted();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not apply proposal');
+      const message = cause instanceof Error ? cause.message : 'Could not apply proposal';
+      setError(
+        appliedIds.current.has(id)
+          ? `The text is in your document, but the change is not confirmed as saved. ${message} Choose Retry saving; the text will not be inserted again.`
+          : message,
+      );
     } finally {
       accepting.current = false;
       setBusy(false);

@@ -23,6 +23,23 @@ const replySchema = z.object({
   citedSourceIds: z.array(z.string().uuid()).max(100).default([]),
 });
 
+/** Each line becomes a paragraph in the editor, so blank separator lines are dropped. */
+function paragraphs(text: string): string {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n(?:[ \t]*\n)+/g, '\n')
+    .replace(/^\n+|\n+$/g, '');
+}
+
+/** Compares wording only: DOCX stores some hyphens as elements and re-flows whitespace. */
+function comparable(text: string): string {
+  return text
+    .replace(/\u00ad/g, '')
+    .replace(/\u2011/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 @Injectable()
 export class OfficeAiService {
   constructor(
@@ -140,7 +157,7 @@ export class OfficeAiService {
           type: 'office-text',
           action: mode === 'edit' ? 'replace' : 'insert',
           originalText: mode === 'edit' ? request.selectedText : '',
-          text: reply.text,
+          text: paragraphs(reply.text),
           fileHash: analysis.fileHash,
           version: snapshot.version,
         })
@@ -208,10 +225,9 @@ export class OfficeAiService {
       throw new ConflictException('The editor has not saved the change yet.');
     const { file } = await this.office.download(projectId, proposal.documentId);
     const analysis = await extractDocumentAnalysis(file);
-    const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
     if (
       analysis.fileHash !== document.fileHash ||
-      !normalize(analysis.plainText).includes(normalize(revision.text))
+      !comparable(analysis.plainText).includes(comparable(revision.text))
     ) {
       throw new ConflictException('The saved document does not contain the proposed text yet.');
     }

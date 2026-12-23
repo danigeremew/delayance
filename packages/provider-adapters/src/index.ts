@@ -30,8 +30,11 @@ function responseText(value: unknown): string {
   const data = parsed.data;
   const candidate = data.candidates?.[0];
   if (data.promptFeedback?.blockReason) throw new Error('Gemini blocked the request');
+  if (candidate?.finishReason === 'MAX_TOKENS') {
+    throw new Error('Gemini reached its reply limit. Ask for a shorter result and retry.');
+  }
   if (candidate?.finishReason && candidate.finishReason !== 'STOP') {
-    throw new Error('Gemini did not complete the response; try a shorter request');
+    throw new Error('Gemini stopped before finishing the reply. Rephrase the request and retry.');
   }
   return (
     candidate?.content?.parts
@@ -41,13 +44,29 @@ function responseText(value: unknown): string {
   );
 }
 
-export function geminiRequestError(status: number): Error {
+const INVALID_KEY = 'The API key is invalid. Replace it in AI settings.';
+
+/** Reads only Google's machine-readable reason; the rest of the body is never used. */
+async function isInvalidKey(response: Response): Promise<boolean> {
+  const parsed = z
+    .object({
+      error: z.object({ details: z.array(z.object({ reason: z.string().optional() })) }),
+    })
+    .safeParse(await response.json().catch(() => null));
+  return (
+    parsed.success && parsed.data.error.details.some((item) => item.reason === 'API_KEY_INVALID')
+  );
+}
+
+export function geminiRequestError(status: number, invalidKey = false): Error {
+  if (invalidKey) return new Error(`Gemini request failed (${status}). ${INVALID_KEY}`);
   const advice: Record<number, string> = {
     400: 'Check your API key and whether the selected model supports this request.',
-    401: 'The API key is invalid. Replace it in AI settings.',
+    401: INVALID_KEY,
     403: 'The API key lacks access. Check key restrictions, project permissions and regional availability.',
     404: 'This model is unavailable for your key. Choose a current text model in AI settings.',
     429: 'Quota or rate limit reached. Check Google AI Studio billing and quota, then retry.',
+    500: 'Gemini had an internal error. Retry shortly.',
     503: 'Gemini is temporarily unavailable. Retry shortly.',
   };
   return new Error(
@@ -97,11 +116,20 @@ export class GeminiAdapter implements AiProvider {
         }),
         signal: AbortSignal.timeout(120_000),
       },
-    ).catch(() => {
-      throw new Error('Could not reach Gemini');
+    ).catch((error: unknown) => {
+      throw new Error(
+        error instanceof Error && error.name === 'TimeoutError'
+          ? 'Gemini took too long to reply. Retry, or ask for a shorter result.'
+          : 'Could not reach Gemini. Check the server network connection and retry.',
+      );
     });
     // Provider error bodies can contain submitted content; never expose them.
-    if (!response.ok) throw geminiRequestError(response.status);
+    if (!response.ok) {
+      throw geminiRequestError(
+        response.status,
+        response.status === 400 && (await isInvalidKey(response)),
+      );
+    }
     return response;
   }
 

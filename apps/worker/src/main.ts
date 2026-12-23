@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { parseEnv } from '@delayance/validation';
 import {
   exportDocx,
+  EXTRACTOR_VERSION,
   extractDocumentAnalysis,
   importDocx,
   documentToPrintHtml,
@@ -63,6 +64,46 @@ function hashEmbed(text: string, dims = 32): number[] {
   }
   const norm = Math.sqrt(vec.reduce((a, b) => a + b * b, 0)) || 1;
   return vec.map((v) => v / norm);
+}
+
+/** Rebuild analyses written by older extraction rules. Edit times are left alone. */
+async function refreshStaleAnalyses() {
+  const stale = await pool.query<{
+    id: string;
+    file_key: string;
+    file_hash: string;
+    current_version: number;
+  }>(
+    `SELECT id, file_key, file_hash, current_version FROM documents
+     WHERE file_key IS NOT NULL AND analysis_content IS NOT NULL
+       AND COALESCE((analysis_content->>'extractorVersion')::int, 1) < $1`,
+    [EXTRACTOR_VERSION],
+  );
+  for (const row of stale.rows) {
+    try {
+      const analysis = await extractDocumentAnalysis(await getObject(row.file_key));
+      if (analysis.fileHash !== row.file_hash) throw new Error('Document object hash mismatch');
+      // A save may have overtaken this document; its own extract job then applies.
+      await pool.query(
+        `UPDATE documents
+         SET analysis_content = $1::jsonb, analysis_version = $2,
+             analysis_status = 'ready', analysis_error = NULL, search_text = $3
+         WHERE id = $4 AND file_hash = $5 AND current_version = $2`,
+        [
+          JSON.stringify(analysis),
+          row.current_version,
+          analysis.plainText.slice(0, 100000),
+          row.id,
+          row.file_hash,
+        ],
+      );
+    } catch (error) {
+      console.error(
+        `Could not re-analyze document ${row.id}:`,
+        error instanceof Error ? error.message : 'unknown error',
+      );
+    }
+  }
 }
 
 async function renderPdf(html: string): Promise<Buffer> {
@@ -333,6 +374,13 @@ async function main() {
       throw err;
     }
   });
+
+  void refreshStaleAnalyses().catch((error: unknown) =>
+    console.error(
+      'Analysis refresh failed:',
+      error instanceof Error ? error.message : 'unknown error',
+    ),
+  );
 }
 
 main().catch((err) => {

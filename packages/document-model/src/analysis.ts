@@ -25,6 +25,8 @@ export type AnalysisNode = z.infer<typeof analysisNodeSchema>;
  */
 export const documentAnalysisSchema = z.object({
   schemaVersion: z.literal(1),
+  /** Which extraction rules produced this analysis; absent on the first ones. */
+  extractorVersion: z.number().int().positive().optional(),
   fileHash: z.string().regex(/^[a-f0-9]{64}$/),
   extractedAt: z.string().datetime(),
   title: z.string().optional(),

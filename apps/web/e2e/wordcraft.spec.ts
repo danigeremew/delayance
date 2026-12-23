@@ -1,3 +1,4 @@
+import { extractDocumentAnalysis } from '@delayance/docx-engine';
 import { expect, test, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -73,6 +74,7 @@ async function fixture(
     savedElsewhereAfterRead?: string;
     deleted?: Set<string>;
     otherDocuments?: { id: string; title: string }[];
+    aiText?: string;
   } = {},
 ) {
   await page.addInitScript(() => {
@@ -159,7 +161,7 @@ async function fixture(
             type: 'office-text',
             action: 'replace',
             originalText: input.selectedText,
-            text: 'AI proposal accepted in Wordcraft',
+            text: contract.aiText ?? 'AI proposal accepted in Wordcraft',
             fileHash: hash(),
             version,
           },
@@ -180,9 +182,9 @@ async function fixture(
     }
     if (pathname.endsWith('/office-complete')) {
       expect(saves).toBe(1);
-      const saved = await JSZip.loadAsync(bytes);
-      expect(await saved.file('word/document.xml')?.async('string')).toContain(
-        'AI proposal accepted in Wordcraft',
+      // The same extraction the API uses to confirm the change and to brief the next request.
+      expect((await extractDocumentAnalysis(bytes)).plainText).toContain(
+        contract.aiText ?? 'AI proposal accepted in Wordcraft',
       );
       if (proposal) proposal.status = 'accepted';
       return json({ ok: true });
@@ -597,6 +599,31 @@ for (const decision of ['accept', 'reject'] as const) {
     }
   });
 }
+
+test('real Wordcraft saves AI paragraphs as paragraphs that can be read back', async ({ page }) => {
+  test.skip(!built, 'Run pnpm wordcraft:build to exercise the real Rust/WASM editor.');
+  const aiText = 'First AI paragraph\nSecond AI paragraph\nThird AI paragraph';
+  const data = await fixture(page, 'write', null, false, { aiText });
+  await expect(page.getByText('Loading Wordcraft…', { exact: true })).toHaveCount(0, {
+    timeout: 90000,
+  });
+  expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
+  await page.locator('.dl-ai-composer-pills button').first().click();
+  await page
+    .getByRole('option')
+    .filter({ has: page.locator('.dl-ai-menu-label', { hasText: 'Edit' }) })
+    .click();
+  await page.locator('.dl-ai-composer-input').fill('Rewrite as three paragraphs');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await page.getByRole('button', { name: 'Accept preview', exact: true }).click();
+  await expect(page.getByText('Applied to document', { exact: true })).toBeVisible();
+  expect(data.saves()).toBe(1);
+  const saved = await JSZip.loadAsync(data.bytes());
+  const xml = await saved.file('word/document.xml')!.async('string');
+  expect(xml.match(/<w:p[ >]/g)).toHaveLength(3);
+  expect(xml).not.toContain('<w:br');
+  expect((await extractDocumentAnalysis(data.bytes())).plainText).toBe(aiText);
+});
 
 test('rejects an outdated editor before acquiring a WOPI lock', async ({ page }) => {
   await page.route('**/wordcraft/index.html*', (route) =>

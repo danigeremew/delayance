@@ -146,7 +146,8 @@ pub fn apply_text(session: &mut wordcraft_engine::Session, text: &str) -> Result
     let replaces = session.prefs.typing_replaces_selection;
     session.prefs.overtype = false;
     session.prefs.typing_replaces_selection = true;
-    let result = session.run("text.insert", &json!({"text": text, "raw": true})).map_err(|e| e.to_string());
+    // Plain-text paste makes each line its own paragraph; typing a line feed would only break the line.
+    let result = session.run("edit.pasteText", &json!({"text": text})).map_err(|e| e.to_string());
     session.close_typing();
     session.prefs.overtype = overtype;
     session.prefs.typing_replaces_selection = replaces;
@@ -417,6 +418,16 @@ mod tests {
         app.run("select.all", json!({})).unwrap();
         assert_eq!(app.session.selected_text(), "Original");
         assert!(!app.session.prefs.typing_replaces_selection);
+    }
+    #[test]
+    fn each_inserted_line_becomes_a_paragraph_in_one_undo_step() {
+        let mut app = preview_app();
+        stage_preview(&mut app, "p".into(), " one\r\ntwo\nthree".into()).unwrap();
+        resolve_preview(&mut app, "p", true).unwrap();
+        let texts = |app: &WordApp| app.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&app), ["Original one", "two", "three"]);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(texts(&app), ["Original"]);
     }
     #[test]
     fn standalone_has_no_host_reservations_or_theme() {
