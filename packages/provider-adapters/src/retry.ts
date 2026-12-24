@@ -22,7 +22,11 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
  * Retries rate limits and outages with backoff. Nothing else is retried, and never a reply that has
  * already started to arrive.
  */
-export function withRetries(provider: AiProvider, delays = [1_000, 3_000]): AiProvider {
+export function withRetries(
+  provider: AiProvider,
+  delays = [1_000, 3_000],
+  onRetry?: (error: ProviderError, delayMs: number) => void,
+): AiProvider {
   async function retry<T>(
     signal: AbortSignal | undefined,
     started: () => boolean,
@@ -40,6 +44,7 @@ export function withRetries(provider: AiProvider, delays = [1_000, 3_000]): AiPr
         if (!retryable) throw error;
         const delay = Math.max(delays[attempt]!, error.retryAfterMs ?? 0);
         if (delay > LONGEST_WAIT) throw error;
+        onRetry?.(error, delay);
         await wait(delay, signal);
       }
     }

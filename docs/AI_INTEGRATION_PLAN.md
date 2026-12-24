@@ -5,7 +5,7 @@ live provider. Step 2 uses fixed character budgets, lists older requests instead
 and makes chats private to their author. In step 3 the editor selects a passage by its paragraph
 text, and tables cannot be targeted. In step 4 per-model context sizes were not added and the server
 URL stayed in the project settings. In step 5 reply limits are set per mode, but no separate thinking
-limit is set for Gemini or OpenAI, pending a check against the live APIs. The old JSON-operation path
+limit is set for OpenAI. Gemini 3 and later are asked to think at the `low` level. The old JSON-operation path
 was removed without a production check, because the web app had no way left to reach it.
 
 Goal: the assistant works on the open document, remembers the conversation, and behaves the same

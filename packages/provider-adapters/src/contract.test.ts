@@ -247,6 +247,25 @@ describe('streamed replies', () => {
   });
 });
 
+describe('Gemini thinking', () => {
+  it.each([
+    ['gemini-4-helium', { thinkingLevel: 'low' }],
+    ['gemini-3.8-flash', { thinkingLevel: 'low' }],
+    ['gemini-2.5-flash', undefined],
+  ])('%s is sent %o', async (model, expected) => {
+    let body = '';
+    const provider = cases[0]![1](async (_, init) => {
+      body = String(init?.body);
+      return gemini('ok');
+    });
+    await provider.completeStructured([{ role: 'user', content: 'Hello' }], {
+      model,
+      schemaHint: '{}',
+    });
+    expect(JSON.parse(body).generationConfig.thinkingConfig).toEqual(expected);
+  });
+});
+
 describe('retries', () => {
   const provider = (...outcomes: (ProviderError | string)[]) => {
     const complete = vi.fn(async () => {

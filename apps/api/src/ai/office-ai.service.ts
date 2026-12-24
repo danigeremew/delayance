@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
 } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
@@ -138,6 +139,8 @@ const REPLY_TOKENS = { ask: 16_000, review: 16_000, write: 32_000, edit: 32_000,
 
 @Injectable()
 export class OfficeAiService {
+  private readonly logger = new Logger(OfficeAiService.name);
+
   constructor(
     private readonly database: DatabaseService,
     private readonly documents: DocumentsService,
@@ -243,6 +246,9 @@ export class OfficeAiService {
     let reported = false;
     const ask = async (messages: LlmMessage[]) => {
       signal?.throwIfAborted();
+      const sent = Date.now();
+      let firstText: number | null = null;
+      const forward = onEvent && answerStream((text) => onEvent({ type: 'delta', text }));
       const raw = await adapter.completeStructured(messages, {
         model,
         schemaHint:
@@ -255,8 +261,20 @@ export class OfficeAiService {
           usage.inputTokens += spent.inputTokens;
           usage.outputTokens += spent.outputTokens;
         },
-        ...(onEvent ? { onText: answerStream((text) => onEvent({ type: 'delta', text })) } : {}),
+        ...(forward
+          ? {
+              onText: (chunk: string) => {
+                firstText ??= Date.now() - sent;
+                forward(chunk);
+              },
+            }
+          : {}),
       });
+      // Timings only: never prompts or replies.
+      this.logger.log(
+        `${provider} ${model}: first text after ${firstText ?? '-'} ms, done after ${Date.now() - sent} ms, ` +
+          `${usage.inputTokens} in / ${usage.outputTokens} out tokens`,
+      );
       return replySchema.safeParse(raw).data ?? null;
     };
     const askOrNull = (messages: LlmMessage[]) =>

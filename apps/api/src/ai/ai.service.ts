@@ -225,6 +225,9 @@ export class AiService {
             requirePrivate: localOnly,
           },
         }),
+        undefined,
+        (error, delayMs) =>
+          this.logger.warn(`${info.id} ${model}: ${error.kind}, retrying in ${delayMs} ms`),
       );
       return { adapter, model, provider: info.id, policy: row?.policy ?? ('any' as const) };
     } catch (error) {

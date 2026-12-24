@@ -76,6 +76,9 @@ function responseText(value: unknown): string {
   );
 }
 
+/** Thinking levels exist from Gemini 3; older models reject the setting. */
+const HAS_THINKING_LEVEL = /^gemini-(?:[3-9]|helium)/;
+
 const INVALID_KEY = 'The API key is invalid. Replace it in AI settings.';
 
 /** Reads only Google's machine-readable reason; the rest of the body is never used. */
@@ -160,6 +163,10 @@ export class GeminiAdapter implements AiProvider {
             temperature: options.temperature ?? 0.2,
             maxOutputTokens: options.maxTokens ?? 8192,
             ...(structured ? { responseMimeType: 'application/json' } : {}),
+            // The default is `high`, which keeps people waiting long before the first word.
+            ...(HAS_THINKING_LEVEL.test(options.model)
+              ? { thinkingConfig: { thinkingLevel: 'low' } }
+              : {}),
           },
         }),
         // Long drafts stream past two minutes.
