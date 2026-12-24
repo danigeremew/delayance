@@ -11,6 +11,7 @@ import {
   parseBaseUrl,
   PROVIDERS,
   providerInfo,
+  supportsEffort,
   withRetries,
   type ProviderInfo,
 } from '@delayance/provider-adapters';
@@ -85,6 +86,7 @@ export class AiService {
       policy: row?.policy ?? 'any',
       provider: info.id,
       model,
+      supportsEffort: supportsEffort(info.id, model),
       baseUrl: row?.baseUrl ?? null,
       /** False while a required key or server address is missing. */
       hasApiKey: info.customBaseUrl ? Boolean(row?.baseUrl) : hasKey,

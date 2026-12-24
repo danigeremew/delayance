@@ -266,6 +266,35 @@ describe('Gemini thinking', () => {
   });
 });
 
+describe('effort', () => {
+  const sent = async (index: number, model: string, effort: 'high' | undefined) => {
+    let body = '';
+    const provider = cases[index]![1](async (_, init) => {
+      body = String(init?.body);
+      return cases[index]![2]('ok');
+    });
+    await provider.completeStructured([{ role: 'user', content: 'Hello' }], {
+      model,
+      schemaHint: '{}',
+      effort,
+    });
+    return JSON.parse(body);
+  };
+
+  it('sends the chosen level the way each provider names it', async () => {
+    expect((await sent(0, 'gemini-4-helium', 'high')).generationConfig.thinkingConfig).toEqual({
+      thinkingLevel: 'high',
+    });
+    expect((await sent(1, 'gpt-5', 'high')).reasoning_effort).toBe('high');
+    expect((await sent(2, 'claude-opus-5-6', 'high')).output_config).toEqual({ effort: 'high' });
+  });
+
+  it('leaves it out for models without the setting', async () => {
+    expect((await sent(1, 'gpt-4o', 'high')).reasoning_effort).toBeUndefined();
+    expect((await sent(2, 'claude-haiku-4-5', 'high')).output_config).toBeUndefined();
+  });
+});
+
 describe('retries', () => {
   const provider = (...outcomes: (ProviderError | string)[]) => {
     const complete = vi.fn(async () => {

@@ -13,6 +13,8 @@ export interface CompleteOptions {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  /** How hard to think before replying. Ignored by models without the setting. */
+  effort?: 'low' | 'medium' | 'high';
   /** Token counts for one call, when the provider reports them. */
   onUsage?: (usage: TokenUsage) => void;
 }

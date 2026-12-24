@@ -255,6 +255,7 @@ export class OfficeAiService {
           '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
         schema: replyJsonSchema(allowed),
         maxTokens: REPLY_TOKENS[mode],
+        effort: request.effort,
         signal,
         onUsage: (spent) => {
           reported = true;
@@ -272,7 +273,7 @@ export class OfficeAiService {
       });
       // Timings only: never prompts or replies.
       this.logger.log(
-        `${provider} ${model}: first text after ${firstText ?? '-'} ms, done after ${Date.now() - sent} ms, ` +
+        `${provider} ${model} (effort ${request.effort ?? 'default'}): first text after ${firstText ?? '-'} ms, done after ${Date.now() - sent} ms, ` +
           `${usage.inputTokens} in / ${usage.outputTokens} out tokens`,
       );
       return replySchema.safeParse(raw).data ?? null;

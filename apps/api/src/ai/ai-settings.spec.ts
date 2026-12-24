@@ -91,6 +91,7 @@ describe('AI project settings', () => {
       projectId: 'project',
       provider: 'gemini',
       model: 'gemini-2.5-flash',
+      supportsEffort: false,
       policy: 'any',
       baseUrl: null,
       hasApiKey: true,

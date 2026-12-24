@@ -7,11 +7,12 @@ import {
   type ProviderModel,
   type StructuredCompleteOptions,
 } from '@delayance/ai-core';
+import { supportsEffort } from './effort';
 import { parseJsonReply, retryAfterMs } from './shared';
 
 /** Models that can re-run a safety-declined request on another model within the same call. */
 const WITH_FALLBACKS = /^claude-(fable-5-[12]|opus-5(-[56])?|sonnet-5-[56])$/;
-/** Models whose default effort is stated explicitly. */
+/** Models whose effort is stated even when none was chosen. */
 const WITH_EFFORT = /^claude-(opus|sonnet)-5-[56]$/;
 
 function providerError(error: unknown): unknown {
@@ -75,7 +76,10 @@ export class AnthropicAdapter implements AiProvider {
       .map((message) => message.content)
       .join('\n\n');
     const output = {
-      ...(WITH_EFFORT.test(options.model) ? { effort: 'medium' as const } : {}),
+      ...(supportsEffort('anthropic', options.model) &&
+      (options.effort || WITH_EFFORT.test(options.model))
+        ? { effort: options.effort ?? ('medium' as const) }
+        : {}),
       ...(schema ? { format: { type: 'json_schema' as const, schema } } : {}),
     };
     const params = {

@@ -22,6 +22,15 @@ const PROVIDER_NAMES: Record<string, { name: string; keyHint: string }> = {
   'openai-compatible': { name: 'Server', keyHint: 'Leave blank if the server needs none' },
 };
 
+const EFFORTS = [
+  { id: 'low', label: 'Low', hint: 'Fastest replies' },
+  { id: 'medium', label: 'Medium', hint: 'Thinks more before replying' },
+  { id: 'high', label: 'High', hint: 'Best for hard requests, slowest' },
+] as const;
+type Effort = (typeof EFFORTS)[number]['id'];
+/** A personal preference, so it stays in this browser rather than in the project. */
+const EFFORT_KEY = 'delayance.ai.effort';
+
 /** Offered before the provider's own list has loaded. */
 const GEMINI_MODELS = [
   'gemini-3.8-flash',
@@ -296,6 +305,7 @@ export function AiPanel({
     model: string;
     policy: string;
     baseUrl?: string | null;
+    supportsEffort?: boolean;
     hasApiKey?: boolean;
     hasCustomApiKey?: boolean;
     hasAccountApiKey?: boolean;
@@ -305,7 +315,13 @@ export function AiPanel({
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [serverUrl, setServerUrl] = useState('');
   const [sources, setSources] = useState<SourceRow[]>([]);
-  const [menuOpen, setMenuOpen] = useState<'mode' | 'model' | null>(null);
+  const [menuOpen, setMenuOpen] = useState<'mode' | 'model' | 'effort' | null>(null);
+  const [effort, setEffort] = useState<Effort>('low');
+  useEffect(() => {
+    const saved = window.localStorage.getItem(EFFORT_KEY);
+    const known = EFFORTS.find((item) => item.id === saved);
+    if (known) setEffort(known.id);
+  }, []);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>('');
@@ -475,11 +491,12 @@ export function AiPanel({
     if (!settings) return;
 
     try {
-      await apiFetch(`/projects/${projectId}/ai-settings`, {
-        method: 'PUT',
-        body: JSON.stringify({ model }),
-      });
-      setSettings((current) => (current ? { ...current, model } : current));
+      const updated = await apiFetch<NonNullable<typeof settings>>(
+        `/projects/${projectId}/ai-settings`,
+        { method: 'PUT', body: JSON.stringify({ model }) },
+      );
+      // Whether effort applies depends on the model, so take the server's answer.
+      setSettings((current) => (current ? { ...current, ...updated, model } : current));
       setSelectedModel(model);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not update model');
@@ -620,6 +637,7 @@ export function AiPanel({
             mode,
             chatId,
             selectedText: selection?.text ?? '',
+            ...(settings?.supportsEffort ? { effort } : {}),
           }),
         },
         (event) =>
@@ -1457,6 +1475,32 @@ export function AiPanel({
                     </button>
                   ))}
                 </ComposerPill>
+                {settings?.supportsEffort ? (
+                  <ComposerPill
+                    label={EFFORTS.find((item) => item.id === effort)!.label}
+                    title="Effort"
+                    open={menuOpen === 'effort'}
+                    onOpenChange={(open) => setMenuOpen(open ? 'effort' : null)}
+                  >
+                    {EFFORTS.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        data-active={effort === item.id}
+                        aria-selected={effort === item.id}
+                        onClick={() => {
+                          setEffort(item.id);
+                          window.localStorage.setItem(EFFORT_KEY, item.id);
+                          setMenuOpen(null);
+                        }}
+                      >
+                        <span className="dl-ai-menu-label">{item.label}</span>
+                        <span className="dl-ai-menu-hint">{item.hint}</span>
+                      </button>
+                    ))}
+                  </ComposerPill>
+                ) : null}
               </div>
               <div className="dl-ai-composer-tools">
                 <input

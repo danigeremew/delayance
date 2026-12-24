@@ -9,6 +9,7 @@ import {
 } from '@delayance/ai-core';
 import { z } from 'zod';
 import type { HttpRequest } from './network';
+import { supportsEffort } from './effort';
 import { combineSignals, parseJsonReply, retryAfterMs, sseData } from './shared';
 
 const completionSchema = z.object({
@@ -185,6 +186,9 @@ export class OpenAiAdapter implements AiProvider {
         ? { max_tokens: Math.min(limit, COMPATIBLE_LIMIT) }
         : { max_completion_tokens: limit }),
       ...(structured ? { response_format: { type: 'json_object' } } : {}),
+      ...(options.effort && supportsEffort(this.name, options.model)
+        ? { reasoning_effort: options.effort }
+        : {}),
       ...(options.onText ? { stream: true, stream_options: { include_usage: true } } : {}),
     });
     // Some servers ignore `stream` and answer in one piece.

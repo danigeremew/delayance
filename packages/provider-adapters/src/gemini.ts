@@ -9,6 +9,7 @@ import {
   type TokenUsage,
 } from '@delayance/ai-core';
 import { z } from 'zod';
+import { supportsEffort } from './effort';
 import { combineSignals, parseJsonReply, retryAfterMs, sseData } from './shared';
 
 const responseSchema = z.object({
@@ -75,9 +76,6 @@ function responseText(value: unknown): string {
       .join('') ?? ''
   );
 }
-
-/** Thinking levels exist from Gemini 3; older models reject the setting. */
-const HAS_THINKING_LEVEL = /^gemini-(?:[3-9]|helium)/;
 
 const INVALID_KEY = 'The API key is invalid. Replace it in AI settings.';
 
@@ -164,8 +162,8 @@ export class GeminiAdapter implements AiProvider {
             maxOutputTokens: options.maxTokens ?? 8192,
             ...(structured ? { responseMimeType: 'application/json' } : {}),
             // The default is `high`, which keeps people waiting long before the first word.
-            ...(HAS_THINKING_LEVEL.test(options.model)
-              ? { thinkingConfig: { thinkingLevel: 'low' } }
+            ...(supportsEffort('gemini', options.model)
+              ? { thinkingConfig: { thinkingLevel: options.effort ?? 'low' } }
               : {}),
           },
         }),

@@ -39,6 +39,9 @@ const wordcraftColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 export const wordcraftHostLayoutSchema = z.object({
   left: wordcraftDimension,
   right: wordcraftDimension,
+  /** Room at the start of the editor's tab row for the host's own controls. */
+  lead: wordcraftDimension,
+  collapsed: z.boolean(),
   theme: z.object({
     background: wordcraftColor,
     panel: wordcraftColor,
@@ -57,6 +60,8 @@ export const wordcraftLayoutSchema = z
       height: wordcraftDimension.positive(),
       top: wordcraftDimension,
       bottom: wordcraftDimension,
+      tabsBottom: wordcraftDimension.optional(),
+      collapsed: z.boolean().optional(),
       center: wordcraftRectSchema,
       overlays: z.array(wordcraftRectSchema).max(128),
       blocking: z.boolean(),
@@ -152,6 +157,8 @@ export const officeAiRequestSchema = z.object({
   preferredMode: z.enum(['edit', 'write']).optional(),
   chatId: z.string().uuid().optional(),
   selectedText: z.string().max(50000).default(''),
+  /** How hard the model thinks, for providers and models that offer the choice. */
+  effort: z.enum(['low', 'medium', 'high']).optional(),
 });
 
 export const officeTextRevisionSchema = z
