@@ -21,7 +21,9 @@ async function req(path, { method = 'GET', token, body } = {}) {
     data = text;
   }
   if (!res.ok) {
-    throw new Error(`${method} ${path} → ${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+    throw new Error(
+      `${method} ${path} → ${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`,
+    );
   }
   return data;
 }
@@ -244,12 +246,21 @@ async function main() {
     await req(`/projects/${project.id}/ai-settings`, {
       method: 'PUT',
       token,
-      body: { provider: 'ollama', model: 'llama3.2', policy: 'local_only', baseUrl: 'http://127.0.0.1:11434/v1' },
+      body: {
+        provider: 'openai-compatible',
+        model: 'llama3.2',
+        policy: 'local_only',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+      },
     });
-    await req(`/projects/${project.id}/documents/${doc.id}/ai/ask`, {
+    await req(`/projects/${project.id}/documents/${doc.id}/office/ai`, {
       method: 'POST',
       token,
-      body: { instruction: 'Summarize the introduction in one sentence.' },
+      body: {
+        instruction: 'Summarize the introduction in one sentence.',
+        mode: 'ask',
+        selectedText: '',
+      },
     });
     pass('AI Ask (Ollama reachable)');
   } catch (e) {

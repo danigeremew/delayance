@@ -22,7 +22,9 @@ import { aiProposals, projectMemoryItems, projectSources } from '../database/sch
 import { DocumentsService } from '../documents/documents.service';
 import { OfficeService } from '../office/office.service';
 import { canEditContent, roleAtLeast } from '../rbac/roles';
+import { AiRequestLimiter } from './ai-request-limiter';
 import { AiService } from './ai.service';
+import { answerStream } from './answer-stream';
 
 const replySchema = z.object({
   action: z.enum(['answer', 'edit', 'write', 'review', 'clarify']).optional(),
@@ -123,6 +125,17 @@ function chatHistory(rows: Awaited<ReturnType<AiService['listProposals']>>): Off
     });
 }
 
+/** A live view of the reply for the caller. `reset` discards what was shown before a repair. */
+export type OfficeAiEvent = { type: 'delta'; text: string } | { type: 'reset' };
+
+export interface OfficeAiRunOptions {
+  signal?: AbortSignal;
+  onEvent?: (event: OfficeAiEvent) => void;
+}
+
+/** Reply limits include the model's reasoning, so drafting gets the most room. */
+const REPLY_TOKENS = { ask: 16_000, review: 16_000, write: 32_000, edit: 32_000, auto: 32_000 };
+
 @Injectable()
 export class OfficeAiService {
   constructor(
@@ -130,14 +143,29 @@ export class OfficeAiService {
     private readonly documents: DocumentsService,
     private readonly office: OfficeService,
     private readonly ai: AiService,
+    private readonly limiter: AiRequestLimiter,
   ) {}
 
-  async run(
+  run(
     projectId: string,
     documentId: string,
     userId: string,
     role: ProjectRole,
     request: z.infer<typeof officeAiRequestSchema>,
+    options: OfficeAiRunOptions = {},
+  ) {
+    return this.limiter.run(userId, () =>
+      this.turn(projectId, documentId, userId, role, request, options),
+    );
+  }
+
+  private async turn(
+    projectId: string,
+    documentId: string,
+    userId: string,
+    role: ProjectRole,
+    request: z.infer<typeof officeAiRequestSchema>,
+    { signal, onEvent }: OfficeAiRunOptions,
   ) {
     await this.documents.get(projectId, documentId);
     const existing = request.chatId
@@ -211,31 +239,68 @@ export class OfficeAiService {
       ),
       history,
     });
+    const usage = { inputTokens: 0, outputTokens: 0 };
+    let reported = false;
     const ask = async (messages: LlmMessage[]) => {
-      try {
-        const raw = await adapter.completeStructured(messages, {
-          model,
-          schemaHint:
-            '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
-          schema: replyJsonSchema(allowed),
-        });
-        return replySchema.safeParse(raw).data ?? null;
-      } catch (error) {
-        if (error instanceof ProviderError && error.kind === 'invalid_reply') return null;
-        throw new BadRequestException(error instanceof Error ? error.message : 'AI request failed');
-      }
-    };
-    // Providers follow a schema with different strictness, so one repair is allowed.
-    const reply =
-      (await ask(prompt.messages)) ??
-      (await ask([
-        ...prompt.messages,
-        {
-          role: 'user',
-          content:
-            'Your previous reply was not valid. Reply again with JSON only, in the requested shape.',
+      signal?.throwIfAborted();
+      const raw = await adapter.completeStructured(messages, {
+        model,
+        schemaHint:
+          '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
+        schema: replyJsonSchema(allowed),
+        maxTokens: REPLY_TOKENS[mode],
+        signal,
+        onUsage: (spent) => {
+          reported = true;
+          usage.inputTokens += spent.inputTokens;
+          usage.outputTokens += spent.outputTokens;
         },
-      ]));
+        ...(onEvent ? { onText: answerStream((text) => onEvent({ type: 'delta', text })) } : {}),
+      });
+      return replySchema.safeParse(raw).data ?? null;
+    };
+    const askOrNull = (messages: LlmMessage[]) =>
+      ask(messages).catch((error: unknown) => {
+        if (error instanceof ProviderError && error.kind === 'invalid_reply') return null;
+        throw error;
+      });
+    const started = Date.now();
+    const record = (errorKind: string | null) =>
+      this.ai.recordRequest({
+        projectId,
+        userId,
+        provider,
+        model,
+        mode,
+        ...(reported ? usage : {}),
+        durationMs: Date.now() - started,
+        errorKind,
+      });
+    let reply: z.infer<typeof replySchema> | null;
+    try {
+      reply = await askOrNull(prompt.messages);
+      // Providers follow a schema with different strictness, so one repair is allowed.
+      if (!reply) {
+        onEvent?.({ type: 'reset' });
+        reply = await askOrNull([
+          ...prompt.messages,
+          {
+            role: 'user',
+            content:
+              'Your previous reply was not valid. Reply again with JSON only, in the requested shape.',
+          },
+        ]);
+      }
+      signal?.throwIfAborted();
+    } catch (error) {
+      if (signal?.aborted) {
+        await record('cancelled');
+        throw error;
+      }
+      await record(error instanceof ProviderError ? error.kind : 'unexpected');
+      throw new BadRequestException(error instanceof Error ? error.message : 'AI request failed');
+    }
+    await record(reply ? null : 'invalid_reply');
     if (!reply)
       throw new BadRequestException('The AI returned an invalid text proposal. Retry the request.');
     // Only Auto and Edit leave the model a choice; other modes are what the user picked.

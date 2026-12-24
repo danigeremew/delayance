@@ -8,6 +8,7 @@ export { AnthropicAdapter } from './anthropic';
 export { GeminiAdapter, geminiRequestError } from './gemini';
 export { addressAllowed, guardedRequest, parseBaseUrl, type NetworkPolicy } from './network';
 export { OpenAiAdapter } from './openai';
+export { withRetries } from './retry';
 
 export type ProviderId = 'gemini' | 'openai' | 'anthropic' | 'openai-compatible';
 

@@ -85,6 +85,13 @@
       "when": 1750000011000,
       "tag": "0011_ai_credentials",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1750000012000,
+      "tag": "0012_ai_requests",
+      "breakpoints": true
     }
   ]
 }

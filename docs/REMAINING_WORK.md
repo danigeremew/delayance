@@ -26,7 +26,7 @@ Explicitly deferred from Delayance v1. Do not treat these as incomplete bugs of 
 - Org billing, SSO, mobile apps
 - True large-model embeddings (current: deterministic local hash into pgvector)
 - Image OCR for source uploads
-- SSE streaming for AI tokens (REST + proposals are the v1 path)
+- AI usage reporting screens and spending limits (token counts are recorded in `ai_requests`)
 
 ## Optional ops tooling
 

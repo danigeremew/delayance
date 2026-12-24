@@ -1,9 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { apiFetch, apiFetchSse } from '@/lib/api';
+import { apiFetch, apiFetchStream } from '@/lib/api';
 import type { EditorAdapter } from '@/editor/adapter';
-import type { Document } from '@delayance/document-model';
 
 type Mode = 'auto' | 'ask' | 'edit' | 'write' | 'review';
 
@@ -267,33 +266,23 @@ function ComposerPill({
 export function AiPanel({
   projectId,
   documentId,
-  selectedNodeId,
   initialShowSettings = false,
   editor,
   onAccepted,
-  onStreamStart,
-  onStreamToken,
-  onStreamFinish,
-  onStreamAbort,
   onCollapse,
 }: {
   projectId: string;
   documentId: string;
-  selectedNodeId: string | null;
   initialShowSettings?: boolean;
   editor?: EditorAdapter | null;
   onAccepted: () => void;
-  /** Called once before the first streamed token hits the editor. */
-  onStreamStart?: () => void;
-  onStreamToken?: (text: string) => void;
-  /** Final document after stream apply, or null if nothing applied. */
-  onStreamFinish?: (document: Document | null) => void;
-  onStreamAbort?: () => void;
   onCollapse?: () => void;
 }) {
   const [mode, setMode] = useState<Mode>('auto');
   const [instruction, setInstruction] = useState('');
   const [busy, setBusy] = useState(false);
+  /** The request being answered, with as much of the reply as has arrived. */
+  const [live, setLive] = useState<{ prompt: string; answer: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
@@ -474,7 +463,7 @@ export function AiPanel({
   useEffect(() => {
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [proposals, busy, showHistory, showSettings]);
+  }, [proposals, busy, live, showHistory, showSettings]);
 
   const stop = () => {
     abortRef.current?.abort();
@@ -584,20 +573,15 @@ export function AiPanel({
     });
   };
 
-  const run = async (opts?: { preferredMode?: 'edit' | 'write'; instruction?: string }) => {
-    const prompt = (opts?.instruction ?? instruction).trim();
+  const run = async () => {
+    const prompt = instruction.trim();
     if (!prompt || busy || inlineId) return;
     setBusy(true);
     setError(null);
     const ac = new AbortController();
     abortRef.current = ac;
 
-    const useStream =
-      mode === 'write' ||
-      mode === 'auto' ||
-      opts?.preferredMode === 'write' ||
-      opts?.preferredMode === 'edit';
-
+    let answered = false;
     try {
       let chatId = activeChatId;
       if (!chatId) {
@@ -610,210 +594,79 @@ export function AiPanel({
         setOpenTabIds((prev) => [...prev.filter((id) => id !== chat.id), chat.id]);
       }
 
-      if (editor !== undefined) {
-        if (!editor) throw new Error('Wait for the document editor to load.');
-        await editor.save();
-        // Capture before generation, including a collapsed caret for Write.
-        const selection = mode === 'ask' || mode === 'review' ? null : await editor.getSelection();
-        if (
-          (opts?.preferredMode === 'write' || mode === 'write') &&
-          selection &&
-          !selection.isCollapsed
-        ) {
-          throw new Error(
-            'Place the cursor without selecting text for Write, or choose Edit to replace the selection.',
-          );
-        }
-        const result = await apiFetch<{
-          chatId: string;
-          proposal: Proposal;
-          externalProviderWarning: string | null;
-          contextNotice?: string | null;
-          validation: { ok: boolean; errors: string[] };
-        }>(`/projects/${projectId}/documents/${documentId}/office/ai`, {
+      if (!editor) throw new Error('Wait for the document editor to load.');
+      setLive({ prompt, answer: '' });
+      setInstruction('');
+      await editor.save();
+      // Capture before generation, including a collapsed caret for Write.
+      const selection = mode === 'ask' || mode === 'review' ? null : await editor.getSelection();
+      if (mode === 'write' && selection && !selection.isCollapsed) {
+        throw new Error(
+          'Place the cursor without selecting text for Write, or choose Edit to replace the selection.',
+        );
+      }
+      const result = await apiFetchStream<{
+        chatId: string;
+        proposal: Proposal;
+        externalProviderWarning: string | null;
+        contextNotice?: string | null;
+      }>(
+        `/projects/${projectId}/documents/${documentId}/office/ai`,
+        {
           method: 'POST',
           signal: ac.signal,
           body: JSON.stringify({
             instruction: prompt,
-            mode: opts?.preferredMode ? 'auto' : mode,
-            preferredMode: opts?.preferredMode,
+            mode,
             chatId,
             selectedText: selection?.text ?? '',
           }),
+        },
+        (event) =>
+          setLive((current) =>
+            current
+              ? {
+                  prompt,
+                  answer: event.type === 'reset' ? '' : current.answer + (event.text ?? ''),
+                }
+              : current,
+          ),
+      );
+      setWarning(result.contextNotice ?? result.externalProviderWarning);
+      answered = true;
+      setActiveChatId(result.chatId);
+      await Promise.all([loadChats(), loadProposals(result.chatId)]);
+      setLive(null);
+      const revision = officeRevision(result.proposal?.ops[0]);
+      if (
+        revision &&
+        selection &&
+        result.proposal.status === 'pending' &&
+        (result.proposal.mode === 'write' || result.proposal.mode === 'edit')
+      ) {
+        const target = revision.passage ? await editor.selectPassage(revision.passage) : selection;
+        await editor.previewProposal({
+          id: result.proposal.id,
+          handle: target.handle,
+          action: revision.action,
+          text: revision.text,
         });
-        setWarning(result.contextNotice ?? result.externalProviderWarning);
-        if (!opts?.instruction) setInstruction('');
-        setActiveChatId(result.chatId);
-        await Promise.all([loadChats(), loadProposals(result.chatId)]);
-        const revision = officeRevision(result.proposal?.ops[0]);
-        if (
-          revision &&
-          selection &&
-          result.proposal.status === 'pending' &&
-          (result.proposal.mode === 'write' || result.proposal.mode === 'edit')
-        ) {
-          const target = revision.passage
-            ? await editor.selectPassage(revision.passage)
-            : selection;
-          await editor.previewProposal({
-            id: result.proposal.id,
-            handle: target.handle,
-            action: revision.action,
-            text: revision.text,
-          });
-          stagedProposals.current.set(result.proposal.id, result.proposal);
-          setInlineId(result.proposal.id);
-        }
-        return;
+        stagedProposals.current.set(result.proposal.id, result.proposal);
+        setInlineId(result.proposal.id);
       }
-
-      if (useStream && (mode === 'write' || mode === 'auto' || opts?.preferredMode)) {
-        let started = false;
-        let sawError: string | null = null;
-        let finalChatId = chatId;
-        let applied = false;
-        let streamDoc: Document | null = null;
-
-        const streamMode: 'write' | 'auto' =
-          opts?.preferredMode || mode === 'auto' ? 'auto' : 'write';
-
-        await apiFetchSse(
-          `/projects/${projectId}/documents/${documentId}/ai/stream`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              instruction: prompt,
-              nodeIds: selectedNodeId ? [selectedNodeId] : undefined,
-              chatId,
-              mode: streamMode,
-              preferredMode: opts?.preferredMode,
-            }),
-            signal: ac.signal,
-          },
-          (raw) => {
-            const event = raw as {
-              type: string;
-              text?: string;
-              message?: string;
-              proposal?: Proposal;
-              chatId?: string;
-              applied?: boolean;
-              document?: Document | null;
-              externalProviderWarning?: string | null;
-              validation?: { ok: boolean; errors: string[] };
-            };
-
-            if (event.type === 'token' && event.text) {
-              if (!started) {
-                started = true;
-                onStreamStart?.();
-              }
-              onStreamToken?.(event.text);
-              return;
-            }
-
-            if (event.type === 'clarification' && event.proposal && event.chatId) {
-              finalChatId = event.chatId;
-              setActiveChatId(event.chatId);
-              setOpenTabIds((prev) =>
-                prev.includes(event.chatId!) ? prev : [...prev, event.chatId!],
-              );
-              void loadChats();
-              void loadProposals(event.chatId);
-              return;
-            }
-
-            if (event.type === 'done') {
-              if (event.chatId) finalChatId = event.chatId;
-              applied = Boolean(event.applied);
-              streamDoc = event.document ?? null;
-              if (event.externalProviderWarning) setWarning(event.externalProviderWarning);
-              if (event.validation && !event.validation.ok) {
-                setError(
-                  event.validation.errors.join('; ') || 'AI could not produce valid document ops',
-                );
-              }
-              return;
-            }
-
-            if (event.type === 'error') {
-              sawError = event.message ?? 'Stream failed';
-            }
-          },
-        );
-
-        if (sawError) throw new Error(sawError);
-
-        if (!opts?.instruction) setInstruction('');
-        setActiveChatId(finalChatId);
-        setOpenTabIds((prev) => (prev.includes(finalChatId) ? prev : [...prev, finalChatId]));
-        await Promise.all([loadChats(), loadProposals(finalChatId)]);
-
-        if (started) {
-          onStreamFinish?.(applied ? streamDoc : null);
-        } else if (applied) {
-          onAccepted();
-        }
-        return;
-      }
-
-      const endpointMode = opts?.preferredMode ? 'auto' : mode;
-      const body: {
-        instruction: string;
-        nodeIds?: string[];
-        chatId: string;
-        preferredMode?: 'edit' | 'write';
-      } = {
-        instruction: prompt,
-        nodeIds: selectedNodeId ? [selectedNodeId] : undefined,
-        chatId,
-      };
-      if (opts?.preferredMode) body.preferredMode = opts.preferredMode;
-
-      const res = await apiFetch<{
-        proposal: Proposal;
-        chatId: string;
-        applied?: boolean;
-        needsClarification?: boolean;
-        resolvedMode?: string | null;
-        externalProviderWarning: string | null;
-        validation: { ok: boolean; errors: string[] };
-      }>(`/projects/${projectId}/documents/${documentId}/ai/${endpointMode}`, {
-        method: 'POST',
-        body: JSON.stringify(body),
-        signal: ac.signal,
-      });
-      setWarning(res.externalProviderWarning);
-      if (!res.validation.ok) {
-        setError(res.validation.errors.join('; ') || 'AI could not produce valid document ops');
-      }
-      if (!opts?.instruction) setInstruction('');
-      setActiveChatId(res.chatId);
-      setOpenTabIds((prev) => (prev.includes(res.chatId) ? prev : [...prev, res.chatId]));
-      await Promise.all([loadChats(), loadProposals(res.chatId)]);
-      if (res.applied) onAccepted();
     } catch (e) {
-      onStreamAbort?.();
       if (e instanceof Error && (e.name === 'AbortError' || e.message.includes('abort'))) {
         setError('Stopped');
       } else {
         setError(e instanceof Error ? e.message : 'AI request failed');
       }
+      // An unanswered prompt goes back in the box, unless something new was typed meanwhile.
+      if (!answered) setInstruction((current) => current || prompt);
     } finally {
       abortRef.current = null;
+      setLive(null);
       setBusy(false);
     }
-  };
-
-  const resolveClarification = async (proposal: Proposal, preferredMode: 'edit' | 'write') => {
-    try {
-      await apiFetch(`/projects/${projectId}/ai/proposals/${proposal.id}/reject`, {
-        method: 'POST',
-      });
-    } catch {
-      // Still proceed even if discarding the clarification card fails.
-    }
-    await run({ preferredMode, instruction: proposal.promptSummary });
   };
 
   const accept = async (id: string) => {
@@ -824,48 +677,41 @@ export function AiPanel({
     try {
       const proposal = stagedProposals.current.get(id) ?? proposals.find((item) => item.id === id);
       const revision = officeRevision(proposal?.ops[0]);
-      if (revision) {
-        if (!editor) throw new Error('Wait for the document editor to load.');
-        const body = JSON.stringify({ accessToken: editor.getSessionToken() });
-        if (!appliedIds.current.has(id)) {
-          if (inlineId !== id)
-            throw new Error('Preview this proposal in the document before accepting.');
-          await apiFetch(`/projects/${projectId}/ai/proposals/${id}/office-accept`, {
+      if (!revision)
+        throw new Error(
+          'This proposal cannot modify the office document. Generate a new Edit or Write proposal.',
+        );
+      if (!editor) throw new Error('Wait for the document editor to load.');
+      const body = JSON.stringify({ accessToken: editor.getSessionToken() });
+      if (!appliedIds.current.has(id)) {
+        if (inlineId !== id)
+          throw new Error('Preview this proposal in the document before accepting.');
+        await apiFetch(`/projects/${projectId}/ai/proposals/${id}/office-accept`, {
+          method: 'POST',
+          body,
+        });
+        await editor.commitPreview(id);
+        appliedIds.current.add(id);
+        setInlineId(null);
+      }
+      await editor.save();
+      // Retry completion while the saved DOCX snapshot becomes available.
+      // Retry verification, never the paste, while the immutable file version arrives.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await apiFetch(`/projects/${projectId}/ai/proposals/${id}/office-complete`, {
             method: 'POST',
             body,
           });
-          await editor.commitPreview(id);
-          appliedIds.current.add(id);
-          setInlineId(null);
+          break;
+        } catch (cause) {
+          const pendingSave =
+            cause instanceof Error &&
+            (cause.message === 'The editor has not saved the change yet.' ||
+              cause.message === 'The saved document does not contain the proposed text yet.');
+          if (!pendingSave || attempt >= 20) throw cause;
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
         }
-        await editor.save();
-        // Retry completion while the saved DOCX snapshot becomes available.
-        // Retry verification, never the paste, while the immutable file version arrives.
-        for (let attempt = 0; ; attempt++) {
-          try {
-            await apiFetch(`/projects/${projectId}/ai/proposals/${id}/office-complete`, {
-              method: 'POST',
-              body,
-            });
-            break;
-          } catch (cause) {
-            const pendingSave =
-              cause instanceof Error &&
-              (cause.message === 'The editor has not saved the change yet.' ||
-                cause.message === 'The saved document does not contain the proposed text yet.');
-            if (!pendingSave || attempt >= 20) throw cause;
-            await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
-          }
-        }
-      } else {
-        if (editor !== undefined)
-          throw new Error(
-            'This proposal cannot modify the office document. Generate a new Edit or Write proposal.',
-          );
-        await apiFetch(`/projects/${projectId}/ai/proposals/${id}/accept`, {
-          method: 'POST',
-          body: '{}',
-        });
       }
       stagedProposals.current.delete(id);
       await loadProposals(activeChatId);
@@ -1401,7 +1247,7 @@ export function AiPanel({
         </div>
       ) : (
         <div ref={listRef} className="dl-ai-thread">
-          {!activeChatId || (proposals.length === 0 && !busy) ? (
+          {!activeChatId || (proposals.length === 0 && !busy && !live) ? (
             <div className="dl-ai-empty">
               <p className="dl-ai-empty-title">
                 {activeChat ? activeChat.title : 'Start writing with AI'}
@@ -1461,60 +1307,27 @@ export function AiPanel({
                   </div>
                 ) : null}
 
-                {p.status === 'pending' && p.mode === 'auto' ? (
-                  <div className="dl-ai-actions">
-                    <button
-                      type="button"
-                      className="dl-ai-btn dl-ai-btn-primary"
-                      disabled={busy}
-                      onClick={() => void resolveClarification(p, 'edit')}
-                    >
-                      Edit existing
-                    </button>
-                    <button
-                      type="button"
-                      className="dl-ai-btn dl-ai-btn-primary"
-                      disabled={busy}
-                      onClick={() => void resolveClarification(p, 'write')}
-                    >
-                      Write new
-                    </button>
-                    <button
-                      type="button"
-                      className="dl-ai-btn"
-                      disabled={busy}
-                      onClick={() => void reject(p.id)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : null}
-
                 {p.status === 'pending' &&
                 p.mode !== 'ask' &&
                 p.mode !== 'auto' &&
                 p.mode !== 'review' &&
-                p.ops.length > 0 ? (
+                officeRevision(p.ops[0]) ? (
                   <div className="dl-ai-actions">
                     <button
                       type="button"
                       className="dl-ai-btn dl-ai-btn-primary"
                       disabled={busy}
                       onClick={() =>
-                        void (officeRevision(p.ops[0]) &&
-                        inlineId !== p.id &&
-                        !appliedIds.current.has(p.id)
+                        void (inlineId !== p.id && !appliedIds.current.has(p.id)
                           ? previewProposal(p)
                           : accept(p.id))
                       }
                     >
-                      {officeRevision(p.ops[0])
-                        ? appliedIds.current.has(p.id)
-                          ? 'Retry saving'
-                          : inlineId === p.id
-                            ? 'Accept preview'
-                            : 'Preview in document'
-                        : 'Apply to document'}
+                      {appliedIds.current.has(p.id)
+                        ? 'Retry saving'
+                        : inlineId === p.id
+                          ? 'Accept preview'
+                          : 'Preview in document'}
                     </button>
                     <button type="button" className="dl-ai-btn" onClick={() => void reject(p.id)}>
                       Discard
@@ -1528,6 +1341,20 @@ export function AiPanel({
               </div>
             </div>
           ))}
+
+          {live ? (
+            <div className="dl-ai-turn">
+              <div className="dl-ai-bubble dl-ai-bubble-user">
+                <p>{live.prompt}</p>
+              </div>
+              {live.answer ? (
+                <div className="dl-ai-bubble dl-ai-bubble-assistant">
+                  <div className="dl-ai-bubble-meta">Assistant</div>
+                  <p className="dl-ai-bubble-body">{live.answer}</p>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {busy ? (
             <div className="dl-ai-typing">

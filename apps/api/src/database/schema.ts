@@ -347,6 +347,26 @@ export const aiCredentials = pgTable(
   ],
 );
 
+export const aiRequests = pgTable(
+  'ai_requests',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    projectId: uuid('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    provider: text('provider').notNull(),
+    model: text('model').notNull(),
+    mode: text('mode').notNull(),
+    inputTokens: integer('input_tokens'),
+    outputTokens: integer('output_tokens'),
+    durationMs: integer('duration_ms').notNull(),
+    errorKind: text('error_kind'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('ai_requests_project_created_idx').on(table.projectId, table.createdAt)],
+);
+
 export const aiProposalStatusEnum = pgEnum('ai_proposal_status', [
   'pending',
   'accepted',

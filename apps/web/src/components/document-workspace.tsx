@@ -410,7 +410,6 @@ export function DocumentWorkspace() {
             key={documentId}
             projectId={projectId}
             documentId={documentId}
-            selectedNodeId={null}
             editor={editor}
             onCollapse={() => setRightOpen(false)}
             onAccepted={() => setError(null)}

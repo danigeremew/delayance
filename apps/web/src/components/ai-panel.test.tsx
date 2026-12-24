@@ -5,12 +5,7 @@ import { AiPanel } from './ai-panel';
 describe('AiPanel component', () => {
   it('renders the top-right settings gear button and header controls', () => {
     const html = renderToStaticMarkup(
-      <AiPanel
-        projectId="project-123"
-        documentId="doc-456"
-        selectedNodeId={null}
-        onAccepted={() => undefined}
-      />,
+      <AiPanel projectId="project-123" documentId="doc-456" onAccepted={() => undefined} />,
     );
 
     // AI settings gear button exists in header actions
@@ -28,7 +23,6 @@ describe('AiPanel component', () => {
       <AiPanel
         projectId="project-123"
         documentId="doc-456"
-        selectedNodeId={null}
         initialShowSettings={true}
         onAccepted={() => undefined}
       />,

@@ -6,9 +6,10 @@ import {
   type ProviderErrorKind,
   type ProviderModel,
   type StructuredCompleteOptions,
+  type TokenUsage,
 } from '@delayance/ai-core';
 import { z } from 'zod';
-import { combineSignals, parseJsonReply } from './shared';
+import { combineSignals, parseJsonReply, retryAfterMs, sseData } from './shared';
 
 const responseSchema = z.object({
   candidates: z
@@ -26,7 +27,27 @@ const responseSchema = z.object({
     )
     .optional(),
   promptFeedback: z.object({ blockReason: z.string().optional() }).optional(),
+  usageMetadata: z
+    .object({
+      promptTokenCount: z.number().optional(),
+      candidatesTokenCount: z.number().optional(),
+      thoughtsTokenCount: z.number().optional(),
+    })
+    .optional(),
 });
+
+function usageOf(value: unknown): TokenUsage | null {
+  const usage = responseSchema.safeParse(value).data?.usageMetadata;
+  return usage
+    ? {
+        inputTokens: usage.promptTokenCount ?? 0,
+        outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
+      }
+    : null;
+}
+
+const finished = (value: unknown) =>
+  Boolean(responseSchema.safeParse(value).data?.candidates?.[0]?.finishReason);
 
 function responseText(value: unknown): string {
   const parsed = responseSchema.safeParse(value);
@@ -78,7 +99,11 @@ const KINDS: Record<number, ProviderErrorKind> = {
   503: 'unavailable',
 };
 
-export function geminiRequestError(status: number, invalidKey = false): ProviderError {
+export function geminiRequestError(
+  status: number,
+  invalidKey = false,
+  retryAfter?: number,
+): ProviderError {
   if (invalidKey)
     return new ProviderError('auth', `Gemini request failed (${status}). ${INVALID_KEY}`);
   const advice: Record<number, string> = {
@@ -93,6 +118,7 @@ export function geminiRequestError(status: number, invalidKey = false): Provider
   return new ProviderError(
     KINDS[status] ?? 'request',
     `Gemini request failed (${status}). ${advice[status] ?? 'Retry or check your Gemini project settings.'}`,
+    retryAfter,
   );
 }
 
@@ -136,7 +162,8 @@ export class GeminiAdapter implements AiProvider {
             ...(structured ? { responseMimeType: 'application/json' } : {}),
           },
         }),
-        signal: combineSignals(options.signal, 120_000),
+        // Long drafts stream past two minutes.
+        signal: combineSignals(options.signal, 300_000),
       },
     ).catch((error: unknown) => {
       if (options.signal?.aborted) throw error;
@@ -155,32 +182,80 @@ export class GeminiAdapter implements AiProvider {
       throw geminiRequestError(
         response.status,
         response.status === 400 && (await isInvalidKey(response)),
+        retryAfterMs(response.headers),
       );
     }
     return response;
   }
 
   async complete(messages: LlmMessage[], options: CompleteOptions): Promise<string> {
-    const response = await this.request(messages, options);
-    const text = responseText(await response.json());
+    const value = await this.read(await this.request(messages, options), options);
+    const text = responseText(value);
     if (!text.trim()) throw new ProviderError('invalid_reply', 'Gemini returned no text');
     return text;
+  }
+
+  private async read(response: Response, options: CompleteOptions): Promise<unknown> {
+    const value: unknown = await response.json();
+    const usage = usageOf(value);
+    if (usage) options.onUsage?.(usage);
+    return value;
   }
 
   async completeStructured(
     messages: LlmMessage[],
     options: StructuredCompleteOptions,
   ): Promise<unknown> {
-    const response = await this.request(
-      [
-        ...messages,
-        { role: 'user', content: `Respond with JSON only matching: ${options.schemaHint}` },
-      ],
-      options,
-      false,
-      true,
-    );
-    return parseJsonReply(responseText(await response.json()), 'Gemini');
+    const asked: LlmMessage[] = [
+      ...messages,
+      { role: 'user', content: `Respond with JSON only matching: ${options.schemaHint}` },
+    ];
+    if (!options.onText) {
+      const response = await this.request(asked, options, false, true);
+      return parseJsonReply(responseText(await this.read(response, options)), 'Gemini');
+    }
+    let text = '';
+    for await (const delta of this.events(asked, options, true)) {
+      text += delta;
+      options.onText(delta);
+    }
+    return parseJsonReply(text, 'Gemini');
+  }
+
+  /** Text as it arrives. A stream that ends without saying why was cut off. */
+  private async *events(
+    messages: LlmMessage[],
+    options: CompleteOptions,
+    structured = false,
+  ): AsyncIterable<string> {
+    const response = await this.request(messages, options, true, structured);
+    if (!response.body)
+      throw new ProviderError('invalid_reply', 'Gemini stream response had no body');
+    let usage: TokenUsage | null = null;
+    let complete = false;
+    let hasText = false;
+    try {
+      for await (const payload of sseData(response.body)) {
+        let value: unknown;
+        try {
+          value = JSON.parse(payload);
+        } catch {
+          throw new ProviderError('invalid_reply', 'Invalid Gemini stream response');
+        }
+        usage = usageOf(value) ?? usage;
+        complete ||= finished(value);
+        const text = responseText(value);
+        if (text) {
+          hasText = true;
+          yield text;
+        }
+      }
+    } finally {
+      if (usage) options.onUsage?.(usage);
+    }
+    if (!hasText) throw new ProviderError('invalid_reply', 'Gemini returned no text');
+    if (structured && !complete)
+      throw new ProviderError('unavailable', 'Gemini stopped replying partway. Retry.');
   }
 
   async listModels(signal?: AbortSignal): Promise<ProviderModel[]> {
@@ -217,56 +292,7 @@ export class GeminiAdapter implements AiProvider {
       .filter((model) => model.id.startsWith('gemini-') && !/image|tts|live|audio/.test(model.id));
   }
 
-  async *stream(messages: LlmMessage[], options: CompleteOptions): AsyncIterable<string> {
-    const response = await this.request(messages, options, true);
-    if (!response.body)
-      throw new ProviderError('invalid_reply', 'Gemini stream response had no body');
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let hasText = false;
-    function parseEvent(event: string) {
-      const payload = event
-        .split('\n')
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trim())
-        .join('\n');
-      if (!payload) return '';
-      let value: unknown;
-      try {
-        value = JSON.parse(payload);
-      } catch {
-        throw new ProviderError('invalid_reply', 'Invalid Gemini stream response');
-      }
-      return responseText(value);
-    }
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-        let boundary: RegExpExecArray | null;
-        while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
-          const event = buffer.slice(0, boundary.index);
-          buffer = buffer.slice(boundary.index + boundary[0].length);
-          const text = parseEvent(event);
-          if (text) {
-            hasText = true;
-            yield text;
-          }
-        }
-        if (done) break;
-      }
-      if (buffer.trim()) {
-        const text = parseEvent(buffer);
-        if (text) {
-          hasText = true;
-          yield text;
-        }
-      }
-      if (!hasText) throw new ProviderError('invalid_reply', 'Gemini returned no text');
-    } finally {
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
-    }
+  stream(messages: LlmMessage[], options: CompleteOptions): AsyncIterable<string> {
+    return this.events(messages, options);
   }
 }

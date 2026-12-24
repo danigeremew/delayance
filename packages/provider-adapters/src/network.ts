@@ -101,20 +101,46 @@ export function guardedRequest(policy: NetworkPolicy): HttpRequest {
           agent: false,
         },
         (incoming) => {
-          const chunks: Buffer[] = [];
+          const status = incoming.statusCode ?? 502;
+          const headers = new Headers();
+          for (const name of ['content-type', 'retry-after'] as const) {
+            const header = incoming.headers[name];
+            if (header) headers.set(name, header);
+          }
+          // Passed on as it arrives, so a streamed reply reaches the caller at once.
+          let open = true;
           let size = 0;
-          incoming.on('data', (chunk: Buffer) => {
-            size += chunk.length;
-            if (size > LIMIT) request.destroy(new Error('Reply too large'));
-            else chunks.push(chunk);
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const fail = (error: Error) => {
+                if (open) controller.error(error);
+                open = false;
+              };
+              incoming.on('data', (chunk: Buffer) => {
+                if (!open) return;
+                size += chunk.length;
+                if (size > LIMIT) {
+                  fail(new Error('Reply too large'));
+                  request.destroy();
+                } else controller.enqueue(chunk);
+              });
+              incoming.on('error', fail);
+              incoming.on('end', () => {
+                if (open) controller.close();
+                open = false;
+              });
+            },
+            cancel() {
+              open = false;
+              request.destroy();
+            },
           });
-          incoming.on('error', reject);
-          incoming.on('end', () => {
-            const status = incoming.statusCode ?? 502;
-            // A Response cannot carry a body with these, and redirects are never followed.
-            const body = [204, 205, 304].includes(status) ? null : Buffer.concat(chunks);
-            resolve(new Response(body, { status: status < 200 ? 502 : status }));
-          });
+          // A Response cannot carry a body with these, and redirects are never followed.
+          const empty = [204, 205, 304].includes(status);
+          if (empty) incoming.resume();
+          resolve(
+            new Response(empty ? null : body, { status: status < 200 ? 502 : status, headers }),
+          );
         },
       );
       request.on('error', (error) =>

@@ -70,24 +70,34 @@ export async function apiDownload(path: string): Promise<{ blob: Blob; filename:
   const filename = /filename="?([^";]+)"?/i.exec(disposition)?.[1] ?? 'document.docx';
   return { blob: await response.blob(), filename };
 }
-export async function apiFetchSse(
+/**
+ * Like `apiFetch`, for endpoints that can report progress as server-sent events before their result.
+ * `onEvent` receives the progress; a plain JSON reply is returned as it is.
+ */
+export async function apiFetchStream<T>(
   path: string,
   init: RequestInit,
-  onEvent: (event: unknown) => void,
-): Promise<void> {
+  onEvent: (event: { type: string; text?: string }) => void,
+): Promise<T> {
   const headers = new Headers(init.headers);
   if (!headers.has('Content-Type') && init.body) headers.set('Content-Type', 'application/json');
   headers.set('Accept', 'text/event-stream');
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
-  let res = await fetch(`${API_URL}${path}`, { ...init, headers, credentials: 'include' });
+  const options = { ...init, headers, credentials: 'include' as RequestCredentials };
+  let res = await fetch(`${API_URL}${path}`, options);
   if (res.status === 401) {
     const token = await refreshAccessToken();
     if (token) {
       headers.set('Authorization', `Bearer ${token}`);
-      res = await fetch(`${API_URL}${path}`, { ...init, headers, credentials: 'include' });
+      res = await fetch(`${API_URL}${path}`, options);
     }
   }
-  if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
+  if (!res.ok || !res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok)
+      throw new Error((data as { message?: string }).message ?? `Request failed (${res.status})`);
+    return data as T;
+  }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -98,17 +108,19 @@ export async function apiFetchSse(
     const parts = buffer.split('\n\n');
     buffer = parts.pop() ?? '';
     for (const part of parts) {
-      const line = part.split('\n').find((v) => v.trim().startsWith('data:'));
-      const payload = line?.trim().slice(5).trim();
-      if (payload && payload !== '[DONE]') {
-        try {
-          onEvent(JSON.parse(payload));
-        } catch {
-          /* ignore malformed event */
-        }
-      }
+      if (!part.startsWith('data:')) continue;
+      const event = JSON.parse(part.slice(5)) as {
+        type: string;
+        text?: string;
+        message?: string;
+        result?: T;
+      };
+      if (event.type === 'error') throw new Error(event.message ?? 'Request failed');
+      if (event.type === 'done') return event.result as T;
+      onEvent(event);
     }
   }
+  throw new Error('The reply was cut off. Retry the request.');
 }
 export async function updateProfileApi(data: { name?: string; email?: string }) {
   return apiFetch<{ id: string; email: string; name: string }>('/auth/profile', {

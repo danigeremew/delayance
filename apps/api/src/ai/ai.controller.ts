@@ -3,6 +3,7 @@ import {
   BadRequestException,
   Controller,
   Get,
+  HttpException,
   Param,
   Patch,
   Post,
@@ -26,24 +27,6 @@ import { ProjectRoleGuard, type ProjectRequestUser } from '../rbac/project-role.
 import { RequireProjectRoles } from '../rbac/roles';
 import { AiService } from './ai.service';
 import { OfficeAiService } from './office-ai.service';
-
-const aiRequestSchema = z.object({
-  instruction: z.string().min(1).max(20000),
-  nodeIds: z.array(z.string()).optional(),
-  chatId: z.string().uuid().optional(),
-});
-
-const autoRequestSchema = aiRequestSchema.extend({
-  preferredMode: z.enum(['edit', 'write']).optional(),
-});
-
-const streamRequestSchema = z.object({
-  instruction: z.string().min(1).max(20000),
-  nodeIds: z.array(z.string()).optional(),
-  chatId: z.string().uuid().optional(),
-  mode: z.enum(['write', 'auto']).default('write'),
-  preferredMode: z.enum(['edit', 'write']).optional(),
-});
 
 const createChatSchema = z.object({
   title: z.string().max(200).optional(),
@@ -81,15 +64,55 @@ export class AiController {
     }
   }
 
+  /**
+   * Replies as JSON, or as server-sent events when asked to. Closing the connection cancels the
+   * provider call. The event stream only starts with the first text, so earlier failures keep their
+   * HTTP status.
+   */
   @Post('projects/:projectId/documents/:documentId/office/ai')
   @RequireProjectRoles('viewer')
-  runOfficeAi(
+  async runOfficeAi(
     @Param('projectId') projectId: string,
     @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
+    @Req() req: { user: ProjectRequestUser; headers: { accept?: string } },
     @Body(new ZodValidationPipe(officeAiRequestSchema)) body: z.infer<typeof officeAiRequestSchema>,
+    @Res() res: Response,
   ) {
-    return this.officeAi.run(projectId, documentId, req.user.userId, req.user.projectRole!, body);
+    const cancel = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) cancel.abort();
+    });
+    const send = (payload: unknown) => {
+      if (!res.headersSent) {
+        res.status(201);
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('X-Accel-Buffering', 'no');
+      }
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    const streaming = req.headers.accept?.includes('text/event-stream');
+    try {
+      const result = await this.officeAi.run(
+        projectId,
+        documentId,
+        req.user.userId,
+        req.user.projectRole!,
+        body,
+        { signal: cancel.signal, ...(streaming ? { onEvent: send } : {}) },
+      );
+      if (!res.headersSent) return void res.status(201).json(result);
+      send({ type: 'done', result });
+      res.end();
+    } catch (error) {
+      if (cancel.signal.aborted) return void res.end();
+      if (!res.headersSent) throw error;
+      send({
+        type: 'error',
+        message: error instanceof HttpException ? error.message : 'AI request failed',
+      });
+      res.end();
+    }
   }
 
   @Post('projects/:projectId/ai/proposals/:proposalId/office-accept')
@@ -194,150 +217,6 @@ export class AiController {
     });
   }
 
-  @Post('projects/:projectId/documents/:documentId/ai/ask')
-  @RequireProjectRoles('viewer')
-  ask(
-    @Param('projectId') projectId: string,
-    @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
-    @Body(new ZodValidationPipe(aiRequestSchema)) body: z.infer<typeof aiRequestSchema>,
-  ) {
-    return this.ai.runMode({
-      projectId,
-      documentId,
-      userId: req.user.userId,
-      role: req.user.projectRole!,
-      mode: 'ask',
-      instruction: body.instruction,
-      nodeIds: body.nodeIds,
-      chatId: body.chatId,
-    });
-  }
-
-  @Post('projects/:projectId/documents/:documentId/ai/auto')
-  @RequireProjectRoles('viewer')
-  auto(
-    @Param('projectId') projectId: string,
-    @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
-    @Body(new ZodValidationPipe(autoRequestSchema)) body: z.infer<typeof autoRequestSchema>,
-  ) {
-    return this.ai.runAuto({
-      projectId,
-      documentId,
-      userId: req.user.userId,
-      role: req.user.projectRole!,
-      instruction: body.instruction,
-      nodeIds: body.nodeIds,
-      chatId: body.chatId,
-      preferredMode: body.preferredMode,
-    });
-  }
-
-  /** SSE stream for live Write typing (also used by Auto when it resolves to write). */
-  @Post('projects/:projectId/documents/:documentId/ai/stream')
-  @RequireProjectRoles('viewer')
-  async stream(
-    @Param('projectId') projectId: string,
-    @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
-    @Body(new ZodValidationPipe(streamRequestSchema)) body: z.infer<typeof streamRequestSchema>,
-    @Res() res: Response,
-  ) {
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders?.();
-
-    const writeEvent = (payload: unknown) => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
-    };
-
-    try {
-      for await (const event of this.ai.streamWrite({
-        projectId,
-        documentId,
-        userId: req.user.userId,
-        role: req.user.projectRole!,
-        instruction: body.instruction,
-        nodeIds: body.nodeIds,
-        chatId: body.chatId,
-        mode: body.mode,
-        preferredMode: body.preferredMode,
-      })) {
-        writeEvent(event);
-      }
-    } catch (err) {
-      writeEvent({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Stream failed',
-      });
-    } finally {
-      res.end();
-    }
-  }
-
-  @Post('projects/:projectId/documents/:documentId/ai/edit')
-  @RequireProjectRoles('contributor')
-  edit(
-    @Param('projectId') projectId: string,
-    @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
-    @Body(new ZodValidationPipe(aiRequestSchema)) body: z.infer<typeof aiRequestSchema>,
-  ) {
-    return this.ai.runMode({
-      projectId,
-      documentId,
-      userId: req.user.userId,
-      role: req.user.projectRole!,
-      mode: 'edit',
-      instruction: body.instruction,
-      nodeIds: body.nodeIds,
-      chatId: body.chatId,
-    });
-  }
-
-  @Post('projects/:projectId/documents/:documentId/ai/write')
-  @RequireProjectRoles('contributor')
-  write(
-    @Param('projectId') projectId: string,
-    @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
-    @Body(new ZodValidationPipe(aiRequestSchema)) body: z.infer<typeof aiRequestSchema>,
-  ) {
-    return this.ai.runMode({
-      projectId,
-      documentId,
-      userId: req.user.userId,
-      role: req.user.projectRole!,
-      mode: 'write',
-      instruction: body.instruction,
-      nodeIds: body.nodeIds,
-      chatId: body.chatId,
-    });
-  }
-
-  @Post('projects/:projectId/documents/:documentId/ai/review')
-  @RequireProjectRoles('reviewer')
-  review(
-    @Param('projectId') projectId: string,
-    @Param('documentId') documentId: string,
-    @Req() req: { user: ProjectRequestUser },
-    @Body(new ZodValidationPipe(aiRequestSchema)) body: z.infer<typeof aiRequestSchema>,
-  ) {
-    return this.ai.runMode({
-      projectId,
-      documentId,
-      userId: req.user.userId,
-      role: req.user.projectRole!,
-      mode: 'review',
-      instruction: body.instruction,
-      nodeIds: body.nodeIds,
-      chatId: body.chatId,
-    });
-  }
-
   @Get('projects/:projectId/documents/:documentId/ai/proposals')
   @RequireProjectRoles('viewer')
   list(
@@ -357,21 +236,6 @@ export class AiController {
     @Req() req: { user: ProjectRequestUser },
   ) {
     return this.ai.getProposal(projectId, proposalId, req.user.userId);
-  }
-
-  @Post('projects/:projectId/ai/proposals/:proposalId/accept')
-  @RequireProjectRoles('contributor')
-  accept(
-    @Param('projectId') projectId: string,
-    @Param('proposalId') proposalId: string,
-    @Req() req: { user: ProjectRequestUser },
-  ) {
-    return this.ai.acceptProposal({
-      projectId,
-      proposalId,
-      userId: req.user.userId,
-      role: req.user.projectRole!,
-    });
   }
 
   @Post('projects/:projectId/ai/proposals/:proposalId/reject')

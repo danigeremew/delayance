@@ -3,6 +3,7 @@ import type { ProjectRole } from '@delayance/shared-types';
 import type { DatabaseService } from '../database/database.service';
 import type { DocumentsService } from '../documents/documents.service';
 import type { OfficeService } from '../office/office.service';
+import type { AiRequestLimiter } from './ai-request-limiter';
 import type { AiService } from './ai.service';
 import { ProviderError } from '@delayance/ai-core';
 import { OfficeAiService } from './office-ai.service';
@@ -49,7 +50,9 @@ function setup() {
     touchChat: vi.fn().mockResolvedValue(undefined),
     createChat: vi.fn().mockResolvedValue({ id: 'chat' }),
     getProposal: vi.fn().mockResolvedValue(proposal),
+    recordRequest: vi.fn().mockResolvedValue(undefined),
   };
+  const limiter = { run: (_: string, work: () => unknown) => work() };
   const sessionForToken = vi
     .fn()
     .mockResolvedValue({ projectId: 'project', userId: 'user', permission: 'write' });
@@ -67,6 +70,7 @@ function setup() {
     { get } as unknown as DocumentsService,
     office as unknown as OfficeService,
     ai as unknown as AiService,
+    limiter as unknown as AiRequestLimiter,
   );
   const run = (
     mode: 'ask' | 'edit' | 'write' | 'review' | 'auto',
@@ -361,5 +365,57 @@ describe('Wordcraft AI', () => {
       await fixture.service.authorize('project', 'proposal', 'user', 'owner', 'token', true),
     ).toEqual({ ok: true });
     expect(fixture.update).toHaveBeenCalledOnce();
+  });
+
+  const request = { mode: 'ask' as const, selectedText: '', instruction: 'Private question' };
+
+  it('passes the answer on as it arrives, without the rest of the reply', async () => {
+    const fixture = setup();
+    fixture.completeStructured.mockImplementation(async (_, options) => {
+      options.onText('{"action":"answer","answer":"Line');
+      options.onText(' one\\');
+      options.onText('nLine two","text":"hidden"}');
+      options.onUsage({ inputTokens: 10, outputTokens: 4 });
+      return { answer: 'Line one\nLine two' };
+    });
+    const events: unknown[] = [];
+    await fixture.service.run('project', 'document', 'user', 'owner', request, {
+      onEvent: (event) => events.push(event),
+    });
+    expect(events.map((event) => (event as { text: string }).text).join('')).toBe(
+      'Line one\nLine two',
+    );
+    expect(fixture.ai.recordRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ inputTokens: 10, outputTokens: 4, errorKind: null }),
+    );
+    expect(JSON.stringify(fixture.ai.recordRequest.mock.calls)).not.toContain('Private question');
+  });
+
+  it('records why a request failed', async () => {
+    const fixture = setup();
+    fixture.completeStructured.mockRejectedValue(new ProviderError('quota', 'Quota reached'));
+    await expect(fixture.run('ask')).rejects.toThrow('Quota reached');
+    expect(fixture.ai.recordRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ errorKind: 'quota' }),
+    );
+  });
+
+  it('stores nothing from a stopped request', async () => {
+    const fixture = setup();
+    const stop = new AbortController();
+    fixture.completeStructured.mockImplementation(async (_, options) => {
+      stop.abort();
+      expect(options.signal.aborted).toBe(true);
+      return { answer: 'Too late' };
+    });
+    await expect(
+      fixture.service.run('project', 'document', 'user', 'owner', request, {
+        signal: stop.signal,
+      }),
+    ).rejects.toThrow(/abort/i);
+    expect(fixture.insert).not.toHaveBeenCalled();
+    expect(fixture.ai.recordRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ errorKind: 'cancelled' }),
+    );
   });
 });

@@ -7,7 +7,7 @@ import {
   type ProviderModel,
   type StructuredCompleteOptions,
 } from '@delayance/ai-core';
-import { parseJsonReply } from './shared';
+import { parseJsonReply, retryAfterMs } from './shared';
 
 /** Models that can re-run a safety-declined request on another model within the same call. */
 const WITH_FALLBACKS = /^claude-(fable-5-[12]|opus-5(-[56])?|sonnet-5-[56])$/;
@@ -31,7 +31,11 @@ function providerError(error: unknown): unknown {
   if (error instanceof Anthropic.NotFoundError)
     return fail('model', 'This Claude model is unavailable. Choose another in AI settings.');
   if (error instanceof Anthropic.RateLimitError)
-    return fail('quota', 'Claude rate limit reached. Wait a moment and retry.');
+    return new ProviderError(
+      'quota',
+      'Claude rate limit reached. Wait a moment and retry.',
+      retryAfterMs(error.headers),
+    );
   if (error instanceof Anthropic.InternalServerError)
     return fail('unavailable', 'Claude is temporarily unavailable. Retry shortly.');
   if (error instanceof Anthropic.APIError)
@@ -49,7 +53,14 @@ export class AnthropicAdapter implements AiProvider {
 
   constructor(apiKey: string, options: { fetch?: typeof fetch; maxRetries?: number } = {}) {
     if (!apiKey.trim()) throw new ProviderError('auth', 'Anthropic API key required');
-    this.client = new Anthropic({ apiKey, authToken: null, timeout: 600_000, ...options });
+    // `withRetries` retries every provider the same way, so the SDK does not add its own.
+    this.client = new Anthropic({
+      apiKey,
+      authToken: null,
+      timeout: 600_000,
+      maxRetries: 0,
+      ...options,
+    });
   }
 
   /** Streamed so a long draft does not hit an HTTP timeout; only the whole reply is returned. */
@@ -57,6 +68,7 @@ export class AnthropicAdapter implements AiProvider {
     messages: LlmMessage[],
     options: CompleteOptions,
     schema?: Record<string, unknown>,
+    onText?: (delta: string) => void,
   ): Promise<string> {
     const system = messages
       .filter((message) => message.role === 'system')
@@ -75,17 +87,28 @@ export class AnthropicAdapter implements AiProvider {
       ),
       ...(Object.keys(output).length ? { output_config: output } : {}),
     };
-    const reply = await (
-      WITH_FALLBACKS.test(options.model)
-        ? this.client.beta.messages
-            .stream(
-              { ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' },
-              { signal: options.signal },
-            )
-            .finalMessage()
-        : this.client.messages.stream(params, { signal: options.signal }).finalMessage()
-    ).catch((error: unknown) => {
+    const stream = WITH_FALLBACKS.test(options.model)
+      ? this.client.beta.messages.stream(
+          { ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' },
+          { signal: options.signal },
+        )
+      : this.client.messages.stream(params, { signal: options.signal });
+    if (onText)
+      // The two stream types declare `on` differently, but both emit text the same way.
+      (stream as { on(event: 'text', listener: (delta: string) => void): unknown }).on(
+        'text',
+        onText,
+      );
+    const reply = await stream.finalMessage().catch((error: unknown) => {
       throw providerError(error);
+    });
+    const { usage } = reply;
+    options.onUsage?.({
+      inputTokens:
+        usage.input_tokens +
+        (usage.cache_creation_input_tokens ?? 0) +
+        (usage.cache_read_input_tokens ?? 0),
+      outputTokens: usage.output_tokens,
     });
     const stop = String(reply.stop_reason);
     if (stop === 'refusal') throw new ProviderError('blocked', 'Claude declined the request');
@@ -118,6 +141,7 @@ export class AnthropicAdapter implements AiProvider {
       ],
       options,
       options.schema,
+      options.onText,
     );
     return parseJsonReply(text, 'Claude');
   }

@@ -22,8 +22,8 @@ Applications may run as separate processes but share one codebase with clear pac
 | `document-model`    | Versioned document-analysis schema for AI, search, outline, and health      |
 | `document-engine`   | Analysis traversal, citation/reference checks, health rules, and locations  |
 | `docx-engine`       | DOCX analysis extraction, compatibility inspection, and blank-DOCX creation |
-| `ai-core`           | Provider-independent prompts, context packing, op validation                |
-| `provider-adapters` | Gemini text, structured output, and streaming adapter                       |
+| `ai-core`           | Provider-independent prompts, context packing, provider contract            |
+| `provider-adapters` | Provider adapters: structured output, streaming, retries                    |
 | `design-system`     | App theme tokens (separate from document template styles)                   |
 | `shared-types`      | Cross-cutting TypeScript types                                              |
 | `validation`        | Shared Zod schemas                                                          |
@@ -59,7 +59,9 @@ AI providers must never write document content directly to the database.
 
 Pipeline: text proposal → revision/permission validation → preview → accept/reject → editor bridge → WOPI save/version history.
 
-The Wordcraft sidebar uses the office AI endpoint, which extracts context from the current immutable DOCX and stores validated `office-text` revisions in proposal metadata. Ask/Review generate answers without revisions; Edit/Write capture the native caret or selection before generation and stage a highlighted preview in Wordcraft. A separate provisional session renders the text while the original session (including selection, revision and undo history) remains intact. Native ✓/✕ controls send origin-checked decisions to the host; no preview bytes can be saved. Acceptance authorizes through the API before restoring the original session and inserting the text once. Discard restores the original session without saving. The assistant stays mounted when hidden so it continues handling preview decisions. Acceptance verifies a user-scoped writable WOPI session and the original file hash/version before Wordcraft applies the revision to its validated native selection. Completion checks the newly saved DOCX before marking a proposal accepted. Legacy JSON operations are rejected for office-backed documents.
+The Wordcraft sidebar uses the office AI endpoint, which extracts context from the current immutable DOCX and stores validated `office-text` revisions in proposal metadata. Ask/Review generate answers without revisions; Edit/Write capture the native caret or selection before generation and stage a highlighted preview in Wordcraft. A separate provisional session renders the text while the original session (including selection, revision and undo history) remains intact. Native ✓/✕ controls send origin-checked decisions to the host; no preview bytes can be saved. Acceptance authorizes through the API before restoring the original session and inserting the text once. Discard restores the original session without saving. The assistant stays mounted when hidden so it continues handling preview decisions. Acceptance verifies a user-scoped writable WOPI session and the original file hash/version before Wordcraft applies the revision to its validated native selection. Completion checks the newly saved DOCX before marking a proposal accepted.
+
+The office AI endpoint streams the answer as server-sent events when asked to (`Accept: text/event-stream`); document text is previewed only once it is complete and validated. Closing the connection cancels the provider call and stores nothing. Rate limits and outages are retried twice with backoff, each user may run two requests at once (counted in Redis), and `ai_requests` records provider, model, token counts, duration and error type for every turn, never content.
 
 Chats and proposals are private to their author: every list, read, change and acceptance filters on the creating user. Each office request sends the current saved document once, followed by the chat's earlier turns (with whether each proposal was accepted, discarded or not applied) and then the new instruction. Older turns are reduced to a list of requests.
 

@@ -2,10 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createEmptyDocument, generateNodeId } from '@delayance/document-model';
 import { applyOperation, validateDocument } from '@delayance/document-engine';
 import { exportDocx, documentToMarkdown } from '@delayance/docx-engine';
-import { validateAiProposal } from '../src/validate';
 
 describe('v1 acceptance smoke', () => {
-  it('supports write → number → export → AI validate loop', async () => {
+  it('supports write → number → export loop', async () => {
     const base = createEmptyDocument('Acceptance');
     const sectionId = generateNodeId();
     const headingId = generateNodeId();
@@ -32,25 +31,5 @@ describe('v1 acceptance smoke', () => {
 
     const exported = await exportDocx(doc, { includeTocField: true });
     expect(exported.buffer.length).toBeGreaterThan(100);
-
-    const proposal = validateAiProposal(
-      {
-        ops: [
-          {
-            type: 'replace',
-            targetId: headingId,
-            node: {
-              id: headingId,
-              type: 'heading',
-              level: 1,
-              content: [{ type: 'text', text: 'Chapter 1' }],
-            },
-          },
-        ],
-      },
-      doc,
-      'contributor',
-    );
-    expect(proposal.ok).toBe(true);
   });
 });

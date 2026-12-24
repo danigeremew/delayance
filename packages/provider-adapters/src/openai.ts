@@ -9,7 +9,7 @@ import {
 } from '@delayance/ai-core';
 import { z } from 'zod';
 import type { HttpRequest } from './network';
-import { combineSignals, parseJsonReply } from './shared';
+import { combineSignals, parseJsonReply, retryAfterMs, sseData } from './shared';
 
 const completionSchema = z.object({
   choices: z
@@ -20,7 +20,21 @@ const completionSchema = z.object({
       }),
     )
     .min(1),
+  usage: z.object({ prompt_tokens: z.number(), completion_tokens: z.number() }).nullish(),
 });
+const chunkSchema = z.object({
+  choices: z
+    .array(
+      z.object({
+        finish_reason: z.string().nullish(),
+        delta: z.object({ content: z.string().nullish(), refusal: z.string().nullish() }).nullish(),
+      }),
+    )
+    .nullish(),
+  usage: z.object({ prompt_tokens: z.number(), completion_tokens: z.number() }).nullish(),
+});
+/** Local servers reject limits larger than their model's context. */
+const COMPATIBLE_LIMIT = 16_000;
 const modelsSchema = z.object({ data: z.array(z.object({ id: z.string() })) });
 
 const FAILURES: Record<number, [ProviderErrorKind, string]> = {
@@ -55,9 +69,19 @@ export class OpenAiAdapter implements AiProvider {
     return Boolean(this.input.isLocal);
   }
 
-  private async call(path: string, signal: AbortSignal, body?: unknown): Promise<unknown> {
-    const send = this.input.request ?? fetch;
-    const response = await send(`${this.input.baseUrl.replace(/\/+$/, '')}${path}`, {
+  private failure(error: unknown, signal: AbortSignal): unknown {
+    if (error instanceof ProviderError) return error;
+    const reason = signal.aborted ? (signal.reason as Error) : error;
+    const name = reason instanceof Error ? reason.name : '';
+    if (name === 'AbortError') return reason;
+    return name === 'TimeoutError'
+      ? new ProviderError('timeout', `${this.label} took too long to reply. Retry.`)
+      : new ProviderError('network', `Could not reach ${this.label}. Check the address and retry.`);
+  }
+
+  private async send(path: string, signal: AbortSignal, body?: unknown): Promise<Response> {
+    const request = this.input.request ?? fetch;
+    const response = await request(`${this.input.baseUrl.replace(/\/+$/, '')}${path}`, {
       method: body ? 'POST' : 'GET',
       headers: {
         ...(this.input.apiKey ? { Authorization: `Bearer ${this.input.apiKey}` } : {}),
@@ -66,15 +90,7 @@ export class OpenAiAdapter implements AiProvider {
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal,
     }).catch((error: unknown) => {
-      if (error instanceof ProviderError) throw error;
-      const name = error instanceof Error ? error.name : '';
-      if (name === 'AbortError') throw error;
-      throw name === 'TimeoutError'
-        ? new ProviderError('timeout', `${this.label} took too long to reply. Retry.`)
-        : new ProviderError(
-            'network',
-            `Could not reach ${this.label}. Check the address and retry.`,
-          );
+      throw this.failure(error, signal);
     });
     // Provider error bodies can contain submitted content; never expose them.
     if (!response.ok) {
@@ -82,37 +98,114 @@ export class OpenAiAdapter implements AiProvider {
         'request',
         'Check the provider settings.',
       ];
-      throw new ProviderError(kind, `${this.label} request failed (${response.status}). ${advice}`);
+      throw new ProviderError(
+        kind,
+        `${this.label} request failed (${response.status}). ${advice}`,
+        retryAfterMs(response.headers),
+      );
     }
-    return response.json().catch(() => {
+    return response;
+  }
+
+  private json(response: Response, signal: AbortSignal): Promise<unknown> {
+    return response.json().catch((error: unknown) => {
+      if (signal.aborted) throw this.failure(error, signal);
       throw new ProviderError('invalid_reply', `${this.label} sent an unreadable reply`);
     });
   }
 
-  private async chat(messages: LlmMessage[], options: CompleteOptions, structured: boolean) {
-    const limit = options.maxTokens ?? 16_000;
-    const parsed = completionSchema.safeParse(
-      await this.call('/chat/completions', combineSignals(options.signal, 180_000), {
-        model: options.model,
-        messages,
-        // Reasoning models reject sampling settings, so none are sent.
-        ...(this.input.compatible ? { max_tokens: limit } : { max_completion_tokens: limit }),
-        ...(structured ? { response_format: { type: 'json_object' } } : {}),
-      }),
-    );
-    if (!parsed.success)
-      throw new ProviderError('invalid_reply', `${this.label} sent an unexpected reply`);
-    const { finish_reason: finish, message } = parsed.data.choices[0]!;
+  private result(text: string | null | undefined, finish: string | null | undefined): string {
     if (finish === 'length')
       throw new ProviderError(
         'truncated',
         `${this.label} reached its reply limit. Ask for a shorter result and retry.`,
       );
-    if (finish === 'content_filter' || message.refusal)
+    if (finish === 'content_filter')
       throw new ProviderError('blocked', `${this.label} declined the request`);
-    if (!message.content?.trim())
-      throw new ProviderError('invalid_reply', `${this.label} returned no text`);
-    return message.content;
+    if (!text?.trim()) throw new ProviderError('invalid_reply', `${this.label} returned no text`);
+    return text;
+  }
+
+  private async readStream(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    options: StructuredCompleteOptions,
+  ): Promise<string> {
+    let text = '';
+    let finish: string | null = null;
+    let refused = false;
+    try {
+      for await (const payload of sseData(body)) {
+        if (payload === '[DONE]') break;
+        let value: unknown;
+        try {
+          value = JSON.parse(payload);
+        } catch {
+          value = null;
+        }
+        const chunk = chunkSchema.safeParse(value);
+        if (!chunk.success)
+          throw new ProviderError('invalid_reply', `${this.label} sent an unexpected reply`);
+        const usage = chunk.data.usage;
+        if (usage)
+          options.onUsage?.({
+            inputTokens: usage.prompt_tokens,
+            outputTokens: usage.completion_tokens,
+          });
+        const choice = chunk.data.choices?.[0];
+        finish = choice?.finish_reason ?? finish;
+        refused ||= Boolean(choice?.delta?.refusal);
+        const delta = choice?.delta?.content;
+        if (delta) {
+          text += delta;
+          options.onText!(delta);
+        }
+      }
+    } catch (error) {
+      throw this.failure(error, signal);
+    }
+    if (refused) throw new ProviderError('blocked', `${this.label} declined the request`);
+    if (!finish)
+      throw new ProviderError('unavailable', `${this.label} stopped replying partway. Retry.`);
+    return this.result(text, finish);
+  }
+
+  private async chat(
+    messages: LlmMessage[],
+    options: StructuredCompleteOptions | (CompleteOptions & { onText?: undefined }),
+    structured: boolean,
+  ) {
+    const limit = options.maxTokens ?? COMPATIBLE_LIMIT;
+    const signal = combineSignals(options.signal, 300_000);
+    const response = await this.send('/chat/completions', signal, {
+      model: options.model,
+      messages,
+      // Reasoning models reject sampling settings, so none are sent.
+      ...(this.input.compatible
+        ? { max_tokens: Math.min(limit, COMPATIBLE_LIMIT) }
+        : { max_completion_tokens: limit }),
+      ...(structured ? { response_format: { type: 'json_object' } } : {}),
+      ...(options.onText ? { stream: true, stream_options: { include_usage: true } } : {}),
+    });
+    // Some servers ignore `stream` and answer in one piece.
+    if (
+      options.onText &&
+      response.body &&
+      response.headers.get('content-type')?.includes('text/event-stream')
+    )
+      return this.readStream(response.body, signal, options);
+    const parsed = completionSchema.safeParse(await this.json(response, signal));
+    if (!parsed.success)
+      throw new ProviderError('invalid_reply', `${this.label} sent an unexpected reply`);
+    const { usage } = parsed.data;
+    if (usage)
+      options.onUsage?.({
+        inputTokens: usage.prompt_tokens,
+        outputTokens: usage.completion_tokens,
+      });
+    const { finish_reason: finish, message } = parsed.data.choices[0]!;
+    if (message.refusal) throw new ProviderError('blocked', `${this.label} declined the request`);
+    return this.result(message.content, finish);
   }
 
   complete(messages: LlmMessage[], options: CompleteOptions): Promise<string> {
@@ -135,8 +228,9 @@ export class OpenAiAdapter implements AiProvider {
   }
 
   async listModels(signal?: AbortSignal): Promise<ProviderModel[]> {
+    const timed = combineSignals(signal, 30_000);
     const parsed = modelsSchema.safeParse(
-      await this.call('/models', combineSignals(signal, 30_000)),
+      await this.json(await this.send('/models', timed), timed),
     );
     if (!parsed.success)
       throw new ProviderError('invalid_reply', `${this.label} sent an invalid model list`);

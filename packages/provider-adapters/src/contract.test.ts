@@ -6,7 +6,7 @@ import { AnthropicAdapter } from './anthropic';
 import { GeminiAdapter } from './gemini';
 import { addressAllowed, guardedRequest, parseBaseUrl } from './network';
 import { OpenAiAdapter } from './openai';
-import { createProvider, PROVIDERS } from './index';
+import { createProvider, PROVIDERS, withRetries } from './index';
 
 type Outcome = 'ok' | 'truncated' | 'blocked' | 'invalid';
 const reply = '{"answer":"hi"}';
@@ -155,6 +155,141 @@ describe.each(cases)('%s provider contract', (_, create, recorded, model) => {
         }),
     );
     await expect(ask(provider, controller.signal)).rejects.toThrow(/abort/i);
+  });
+});
+
+const events = (payloads: unknown[]) =>
+  new Response(
+    payloads.map((p) => `data: ${typeof p === 'string' ? p : JSON.stringify(p)}\n\n`).join(''),
+    { headers: { 'content-type': 'text/event-stream' } },
+  );
+const halves = ['{"answer":', '"hi"}'];
+const geminiStream = (finish: boolean) =>
+  events(
+    halves.map((text, index) => ({
+      candidates: [
+        {
+          content: { parts: [{ text }] },
+          ...(finish && index === 1 ? { finishReason: 'STOP' } : {}),
+        },
+      ],
+      usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, thoughtsTokenCount: 2 },
+    })),
+  );
+const openaiStream = (finish: boolean) =>
+  events([
+    ...halves.map((content, index) => ({
+      choices: [{ delta: { content }, finish_reason: finish && index === 1 ? 'stop' : null }],
+    })),
+    { choices: [], usage: { prompt_tokens: 7, completion_tokens: 5 } },
+    '[DONE]',
+  ]);
+
+describe('streamed replies', () => {
+  const streamed: [string, (send: Send) => AiProvider, () => Response, string, object][] = [
+    [
+      'gemini',
+      cases[0]![1],
+      () => geminiStream(true),
+      'gemini-3.8-flash',
+      { inputTokens: 7, outputTokens: 5 },
+    ],
+    [
+      'openai',
+      cases[1]![1],
+      () => openaiStream(true),
+      'model-a',
+      { inputTokens: 7, outputTokens: 5 },
+    ],
+    [
+      'anthropic',
+      cases[2]![1],
+      () => claude('ok'),
+      'claude-opus-5-6',
+      { inputTokens: 1, outputTokens: 2 },
+    ],
+  ];
+
+  it.each(streamed)(
+    '%s passes text on as it arrives and reports usage',
+    async (_, create, recorded, model, usage) => {
+      const deltas: string[] = [];
+      const onUsage = vi.fn();
+      const result = await create(async () => recorded()).completeStructured(
+        [{ role: 'user', content: 'Hello' }],
+        { model, schemaHint: '{}', onText: (delta) => deltas.push(delta), onUsage },
+      );
+      expect(result).toEqual({ answer: 'hi' });
+      expect(deltas.join('')).toBe(reply);
+      expect(onUsage).toHaveBeenCalledWith(usage);
+    },
+  );
+
+  it.each([
+    ['gemini', cases[0]![1], () => geminiStream(false), 'gemini-3.8-flash'],
+    ['openai', cases[1]![1], () => openaiStream(false), 'model-a'],
+  ] as const)('%s reports a stream that stops partway', async (_, create, recorded, model) => {
+    await expect(
+      create(async () => recorded()).completeStructured([{ role: 'user', content: 'Hello' }], {
+        model,
+        schemaHint: '{}',
+        onText: () => {},
+      }),
+    ).rejects.toMatchObject({ kind: 'unavailable' });
+  });
+
+  it('accepts a whole reply from a server that ignores streaming', async () => {
+    const result = await cases[1]![1](async () => openai('ok')).completeStructured(
+      [{ role: 'user', content: 'Hello' }],
+      { model: 'model-a', schemaHint: '{}', onText: () => {} },
+    );
+    expect(result).toEqual({ answer: 'hi' });
+  });
+});
+
+describe('retries', () => {
+  const provider = (...outcomes: (ProviderError | string)[]) => {
+    const complete = vi.fn(async () => {
+      const next = outcomes.shift()!;
+      if (next instanceof ProviderError) throw next;
+      return next;
+    });
+    const wrapped = withRetries({ complete } as unknown as AiProvider, [1, 1]);
+    return { complete, run: () => wrapped.complete([], { model: 'm' }) };
+  };
+  const busy = new ProviderError('unavailable', 'busy');
+
+  it('retries rate limits and outages', async () => {
+    const fixture = provider(new ProviderError('quota', 'slow down'), busy, 'done');
+    expect(await fixture.run()).toBe('done');
+    expect(fixture.complete).toHaveBeenCalledTimes(3);
+  });
+
+  it('gives up after the last delay', async () => {
+    const fixture = provider(busy, busy, busy, 'done');
+    await expect(fixture.run()).rejects.toBe(busy);
+    expect(fixture.complete).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    new ProviderError('auth', 'bad key'),
+    new ProviderError('quota', 'tomorrow', 3_600_000),
+  ])('does not retry: $message', async (error) => {
+    const fixture = provider(error, 'done');
+    await expect(fixture.run()).rejects.toBe(error);
+    expect(fixture.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not repeat a reply that has started to arrive', async () => {
+    const completeStructured = vi.fn(async (_: unknown, options: { onText(d: string): void }) => {
+      options.onText('partial');
+      throw busy;
+    });
+    const wrapped = withRetries({ completeStructured } as unknown as AiProvider, [1]);
+    await expect(
+      wrapped.completeStructured([], { model: 'm', schemaHint: '{}', onText: () => {} }),
+    ).rejects.toBe(busy);
+    expect(completeStructured).toHaveBeenCalledTimes(1);
   });
 });
 
