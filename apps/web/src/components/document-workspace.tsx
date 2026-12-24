@@ -10,6 +10,7 @@ import { ProjectName } from '@/components/project-name';
 import { SourcesPanel } from '@/components/sources-panel';
 import { HealthPanel } from '@/components/health-panel';
 import { AiPanel } from '@/components/ai-panel';
+import { SidebarExpandTab } from '@/components/sidebar-expand-tab';
 import { SidebarResizeHandle } from '@/components/sidebar-resize-handle';
 import { DocumentsList, LeftSidebarShell } from '@/components/left-sidebar';
 import { WordcraftEditor } from '@/components/wordcraft-editor';
@@ -17,6 +18,25 @@ import { EDITOR_CHROME_INSETS } from '@/components/editor-loading-shell';
 import { OfficeOutlinePanel } from '@/components/office-outline-panel';
 import { fitWorkspacePanels, type WordcraftLayout } from '@/editor/workspace-layout';
 import type { EditorAdapter, EditorCommand, EditorSaveState } from '@/editor/adapter';
+
+/** Room the editor leaves at the start of its menu row for the logo. */
+const TAB_ROW_LEAD = 46;
+const TAB_ROW_HEIGHT = 64;
+const RIBBON_COOKIE = 'delayance-ribbon';
+
+function TopbarIcon({ d }: { d: string }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d={d}
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 export function DocumentWorkspace() {
   const { projectId, documentId } = useParams<{ projectId: string; documentId: string }>();
@@ -48,11 +68,36 @@ export function DocumentWorkspace() {
     },
     [documentId],
   );
+  const [ribbonCollapsed, setRibbonCollapsed] = useState(false);
+  const rememberRibbon = useCallback((collapsed: boolean) => {
+    setRibbonCollapsed(collapsed);
+    // A cookie without an expiry lasts until the browser is closed.
+    document.cookie = `${RIBBON_COOKIE}=${collapsed ? '1' : '0'}; path=/; SameSite=Lax`;
+  }, []);
+  useEffect(() => {
+    setRibbonCollapsed(document.cookie.split('; ').includes(`${RIBBON_COOKIE}=1`));
+  }, []);
+  // The editor can also collapse its own toolbar (double-clicking a tab), so follow its changes.
+  const reportedCollapse = useRef<boolean | undefined>(undefined);
+  useEffect(() => {
+    const reported = layout?.collapsed;
+    const before = reportedCollapse.current;
+    reportedCollapse.current = reported;
+    if (reported !== undefined && before !== undefined && reported !== before)
+      rememberRibbon(reported);
+  }, [layout?.collapsed, rememberRibbon]);
   const panels = fitWorkspacePanels(
     workspaceWidth,
     leftOpen ? leftWidth : 0,
     rightOpen ? rightWidth : 0,
   );
+  const showLeft = () => setLeftOpen(true);
+  const showRight = () => {
+    setRightOpen(true);
+    // A window too narrow for both sidebars shows the one just asked for.
+    const both = fitWorkspacePanels(workspaceWidth, leftOpen ? leftWidth : 0, rightWidth);
+    if (!both.right) setLeftOpen(false);
+  };
   const [docs, setDocs] = useState<{ id: string; title: string }[]>([]);
   const [editorState, setEditorState] = useState<{
     documentId: string;
@@ -183,87 +228,6 @@ export function DocumentWorkspace() {
 
   return (
     <div className="flex h-screen flex-col bg-[var(--dl-bg)] text-[var(--dl-fg)]">
-      <header className="dl-app-topbar">
-        <div className="dl-app-topbar-main">
-          <BrandLogo href="/projects" className="dl-app-brand" showName={false} />
-          <div className="dl-app-topbar-title-block">
-            <div className="dl-app-topbar-title-row">
-              <ProjectName key={projectId} projectId={projectId} />
-              {lockConflict || saveState !== 'dirty' ? (
-                <span className="dl-app-topbar-status">
-                  {lockConflict ? 'read-only' : saveState}
-                </span>
-              ) : null}
-            </div>
-          </div>
-          <div className="dl-app-topbar-actions" aria-busy={commandPending}>
-            <button
-              type="button"
-              className="dl-topbar-btn"
-              disabled={
-                !layout?.writable ||
-                commandPending ||
-                layout.blocking ||
-                saveState === 'saving' ||
-                saveState === 'loading'
-              }
-              onClick={() =>
-                void editor
-                  ?.save()
-                  .catch((cause) =>
-                    setEditorError(
-                      cause instanceof Error ? cause.message : 'Could not save document.',
-                    ),
-                  )
-              }
-            >
-              Save
-            </button>
-            <button
-              type="button"
-              className="dl-topbar-btn"
-              aria-label="Undo"
-              disabled={!layout?.writable || !layout.canUndo || layout.blocking || commandPending}
-              onClick={() => runCommand({ type: 'undo' })}
-            >
-              ↶
-            </button>
-            <button
-              type="button"
-              className="dl-topbar-btn"
-              aria-label="Redo"
-              disabled={!layout?.writable || !layout.canRedo || layout.blocking || commandPending}
-              onClick={() => runCommand({ type: 'redo' })}
-            >
-              ↷
-            </button>
-            <button
-              type="button"
-              className="dl-topbar-btn"
-              disabled={!layout || layout.blocking || commandPending || saveState === 'loading'}
-              onClick={() => runCommand({ type: 'search-commands' })}
-            >
-              Search commands
-            </button>
-            <button
-              type="button"
-              className="dl-topbar-btn"
-              aria-expanded={panels.left > 0}
-              onClick={() => setLeftOpen(!leftOpen)}
-            >
-              Tools
-            </button>
-            <button
-              type="button"
-              className="dl-topbar-btn"
-              aria-expanded={panels.right > 0}
-              onClick={() => setRightOpen(!rightOpen)}
-            >
-              AI
-            </button>
-          </div>
-        </div>
-      </header>
       {error || editorError ? (
         <div
           role="alert"
@@ -295,6 +259,79 @@ export function DocumentWorkspace() {
         className="relative min-h-0 flex-1 overflow-hidden"
         data-testid="editor-workspace"
       >
+        {layout?.blocking ? null : (
+          <header
+            className="dl-tabrow-bar"
+            style={{ height: layout?.tabsBottom || TAB_ROW_HEIGHT }}
+          >
+            <BrandLogo href="/projects" className="dl-app-brand" showName={false} />
+            <div className="dl-tabrow-heading">
+              <div className="dl-tabrow-title">
+                <ProjectName key={projectId} projectId={projectId} />
+                {lockConflict || saveState !== 'dirty' ? (
+                  <span className="dl-app-topbar-status">
+                    {lockConflict ? 'read-only' : saveState}
+                  </span>
+                ) : null}
+              </div>
+              <div className="dl-tabrow-actions" aria-busy={commandPending}>
+                <button
+                  type="button"
+                  className="dl-topbar-btn"
+                  aria-label="Save"
+                  title="Save"
+                  disabled={
+                    !layout?.writable ||
+                    commandPending ||
+                    saveState === 'saving' ||
+                    saveState === 'loading'
+                  }
+                  onClick={() =>
+                    void editor
+                      ?.save()
+                      .catch((cause) =>
+                        setEditorError(
+                          cause instanceof Error ? cause.message : 'Could not save document.',
+                        ),
+                      )
+                  }
+                >
+                  <TopbarIcon d="M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6" />
+                </button>
+                <button
+                  type="button"
+                  className="dl-topbar-btn"
+                  aria-label="Undo"
+                  title="Undo"
+                  disabled={!layout?.writable || !layout.canUndo || commandPending}
+                  onClick={() => runCommand({ type: 'undo' })}
+                >
+                  <TopbarIcon d="M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6" />
+                </button>
+                <button
+                  type="button"
+                  className="dl-topbar-btn"
+                  aria-label="Redo"
+                  title="Redo"
+                  disabled={!layout?.writable || !layout.canRedo || commandPending}
+                  onClick={() => runCommand({ type: 'redo' })}
+                >
+                  <TopbarIcon d="m15 7 5 5-5 5M20 12H10a6 6 0 0 0-6 6" />
+                </button>
+                <button
+                  type="button"
+                  className="dl-topbar-btn"
+                  aria-label="Search commands"
+                  title="Search commands"
+                  disabled={!layout || commandPending || saveState === 'loading'}
+                  onClick={() => runCommand({ type: 'search-commands' })}
+                >
+                  <TopbarIcon d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14ZM16 16l4 4" />
+                </button>
+              </div>
+            </div>
+          </header>
+        )}
         <main aria-label="Document workspace">
           <WordcraftEditor
             key={`${projectId}:${documentId}:${editorGeneration}`}
@@ -306,6 +343,8 @@ export function DocumentWorkspace() {
             leftWidth={panels.left}
             rightWidth={panels.right}
             onLayout={setLayout}
+            leadWidth={TAB_ROW_LEAD}
+            ribbonCollapsed={ribbonCollapsed}
             loadingInsets={{ ...chromeInsets, left: panels.left, right: panels.right }}
             onError={setEditorError}
             onLockConflict={setLockConflict}
@@ -393,6 +432,40 @@ export function DocumentWorkspace() {
             </LeftSidebarShell>
             <SidebarResizeHandle side="left" onResize={setLeftWidth} />
           </aside>
+        ) : null}
+        {layout && !layout.blocking ? (
+          <button
+            type="button"
+            className="dl-ribbon-toggle"
+            aria-expanded={!ribbonCollapsed}
+            aria-label={ribbonCollapsed ? 'Show toolbar' : 'Hide toolbar'}
+            title={ribbonCollapsed ? 'Show toolbar' : 'Hide toolbar'}
+            style={{
+              top: chromeInsets.top,
+              left: panels.left + (workspaceWidth - panels.left - panels.right) / 2,
+            }}
+            onClick={() => rememberRibbon(!ribbonCollapsed)}
+          >
+            <TopbarIcon d={ribbonCollapsed ? 'm6 9 6 6 6-6' : 'm6 15 6-6 6 6'} />
+          </button>
+        ) : null}
+        {panels.left === 0 ? (
+          <SidebarExpandTab
+            side="left"
+            label="Show tools panel"
+            top={chromeInsets.top}
+            disabled={layout?.blocking}
+            onClick={showLeft}
+          />
+        ) : null}
+        {panels.right === 0 ? (
+          <SidebarExpandTab
+            side="right"
+            label="Show AI panel"
+            top={chromeInsets.top}
+            disabled={layout?.blocking}
+            onClick={showRight}
+          />
         ) : null}
         <aside
           aria-label="AI assistant"

@@ -1636,6 +1636,130 @@ body {
   color: var(--dl-fg);
 }
 
+.dl-tabrow-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 30;
+  pointer-events: none;
+}
+
+.dl-tabrow-bar > * {
+  pointer-events: auto;
+}
+
+.dl-tabrow-bar .dl-app-brand {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0.75rem;
+  display: flex;
+  align-items: center;
+  margin: 0;
+}
+
+.dl-tabrow-bar .dl-app-brand .dl-brand-logo-image {
+  width: 2.75rem;
+  height: 2.75rem;
+}
+
+/* The name sits above the editor's menu row, lined up with its first menu. */
+.dl-tabrow-title,
+.dl-tabrow-actions {
+  display: flex;
+  align-items: center;
+  height: 2rem;
+}
+
+.dl-tabrow-title {
+  gap: 0.5rem;
+  white-space: nowrap;
+}
+
+.dl-tabrow-heading {
+  position: absolute;
+  top: 0.15rem;
+  left: 3.9rem;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.dl-tabrow-bar .dl-app-topbar-title {
+  font-size: 1.2rem;
+  font-weight: 500;
+}
+
+.dl-tabrow-bar .dl-project-name-input {
+  width: 18rem;
+  padding: 0 0.3rem;
+}
+
+.dl-tabrow-actions .dl-topbar-btn {
+  display: inline-flex;
+  border-color: transparent;
+  padding: 0.25rem 0.35rem;
+}
+
+.dl-ribbon-toggle {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 3.5rem;
+  height: 1rem;
+  padding: 0;
+  transform: translateX(-50%);
+  border: 1px solid var(--dl-border);
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+  background: var(--dl-panel);
+  color: var(--dl-muted);
+  cursor: pointer;
+}
+
+.dl-ribbon-toggle:hover {
+  color: var(--dl-fg);
+}
+
+.dl-sidebar-expand {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.15);
+  border: 1px solid var(--dl-border);
+  background: var(--dl-panel);
+  color: var(--dl-muted);
+  cursor: pointer;
+}
+
+.dl-sidebar-expand[data-side='left'] {
+  left: 0;
+  border-left: none;
+  border-radius: 0 6px 6px 0;
+}
+
+.dl-sidebar-expand[data-side='right'] {
+  right: 0;
+  border-right: none;
+  border-radius: 6px 0 0 6px;
+}
+
+.dl-sidebar-expand:hover:not(:disabled) {
+  color: var(--dl-fg);
+}
+
+.dl-sidebar-expand:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
 .dl-tools-panel-body {
   min-height: 0;
   flex: 1;

@@ -420,13 +420,13 @@ test('inline discard restores text without a save and survives hiding the assist
   await expect(
     page.getByText('Saved document text is sent to Gemini.', { exact: true }),
   ).toHaveCount(0);
-  await page.getByRole('button', { name: 'AI', exact: true }).click();
+  await page.getByRole('button', { name: 'Hide AI panel', exact: true }).click();
   await expect(page.getByRole('complementary', { name: 'AI assistant', exact: true })).toBeHidden();
   await page
     .frameLocator('iframe[title="Wordcraft"]')
     .getByRole('button', { name: 'Discard AI text' })
     .click();
-  await page.getByRole('button', { name: 'AI', exact: true }).click();
+  await page.getByRole('button', { name: 'Show AI panel', exact: true }).click();
   await expect(office).toHaveValue('Original text');
   await expect(page.locator('[data-status="rejected"]')).toBeVisible();
   expect(saves()).toBe(0);

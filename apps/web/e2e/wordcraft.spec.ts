@@ -749,9 +749,9 @@ test('real integrated chrome preserves the editor across resizing and layers Fil
   expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
   const selection = await command(page, 'selection');
   const lock = data.lock();
-  await page.getByRole('button', { name: 'Tools', exact: true }).click();
+  await page.getByRole('button', { name: 'Hide tools panel', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.center.x)).toBe(0);
-  await page.getByRole('button', { name: 'Tools', exact: true }).click();
+  await page.getByRole('button', { name: 'Show tools panel', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.center.x)).toBe(380);
   const resize = page.getByRole('separator', { name: 'Resize left sidebar' });
   await resize.hover({ position: { x: 2, y: 100 } });

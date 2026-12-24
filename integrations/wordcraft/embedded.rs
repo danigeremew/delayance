@@ -20,13 +20,19 @@ pub struct HostTheme {
 pub struct HostLayout {
     pub left: f32,
     pub right: f32,
+    /// Room at the start of the tab row for the host's own controls.
+    #[serde(default)]
+    pub lead: f32,
+    /// Whether the host remembers the ribbon as collapsed.
+    #[serde(default)]
+    pub collapsed: Option<bool>,
     pub theme: HostTheme,
 }
 
 impl HostLayout {
     pub fn parse(value: Value) -> Result<Self, String> {
         let layout: Self = serde_json::from_value(value).map_err(|_| "Invalid host layout")?;
-        if ![layout.left, layout.right].iter().all(|n| n.is_finite() && (0.0..=100_000.0).contains(n)) || layout.theme.colors().is_none() {
+        if ![layout.left, layout.right, layout.lead].iter().all(|n| n.is_finite() && (0.0..=100_000.0).contains(n)) || layout.theme.colors().is_none() {
             return Err("Invalid host layout".into());
         }
         Ok(layout)
@@ -101,11 +107,14 @@ pub struct Embedded {
     center: Rect,
     top: f32,
     bottom: f32,
+    tabs_bottom: f32,
+    /// The collapse state last taken from the host, so a stale message cannot undo the user.
+    applied_collapsed: Option<bool>,
 }
 
 impl Default for Embedded {
     fn default() -> Self {
-        Self { preview_controls: None, passage: None, preview: None, host: None, snapshot: Value::Null, center: Rect::ZERO, top: 0.0, bottom: 0.0 }
+        Self { preview_controls: None, passage: None, preview: None, host: None, snapshot: Value::Null, center: Rect::ZERO, top: 0.0, bottom: 0.0, tabs_bottom: 0.0, applied_collapsed: None }
     }
 }
 
@@ -120,6 +129,23 @@ fn reservation(width: f32, scale: f32, available: f32) -> f32 {
         return 0.0;
     }
     (width / scale).clamp(0.0, available.max(0.0))
+}
+
+/// Applies the host's collapse state and leaves its room at the start of the tab row.
+pub(crate) fn host_chrome(app: &mut WordApp, ui: &mut Ui) {
+    let Some(embedded) = &mut app.embedded else { return };
+    let Some(host) = &embedded.host else { return };
+    if host.collapsed.is_some() && host.collapsed != embedded.applied_collapsed {
+        embedded.applied_collapsed = host.collapsed;
+        app.ui.ribbon_collapsed = host.collapsed == Some(true);
+    }
+    ui.add_space(host.lead / ui.ctx().zoom_factor());
+}
+
+pub(crate) fn note_tabs(app: &mut WordApp, ui: &Ui, tabs: Rect) {
+    if let Some(embedded) = &mut app.embedded {
+        embedded.tabs_bottom = (tabs.max.y - ui.ctx().content_rect().min.y).max(0.0) * ui.ctx().zoom_factor();
+    }
 }
 
 /// Called after the full-width ribbon/status bar, before native document panes.
@@ -329,6 +355,8 @@ pub fn finish(app: &mut WordApp, ui: &Ui) {
         "width": screen.width() * scale,
         "height": screen.height() * scale,
         "top": embedded.top,
+        "tabsBottom": embedded.tabs_bottom,
+        "collapsed": app.ui.ribbon_collapsed,
         "bottom": embedded.bottom,
         "center": css_rect(embedded.center, screen, scale),
         "overlays": overlays,

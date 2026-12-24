@@ -37,6 +37,8 @@ export function WordcraftEditor({
   onSaveState,
   leftWidth,
   rightWidth,
+  leadWidth,
+  ribbonCollapsed,
   onLayout,
   onError,
   onLockConflict,
@@ -48,6 +50,8 @@ export function WordcraftEditor({
   loadingInsets?: { top: number; bottom: number; left: number; right: number };
   leftWidth: number;
   rightWidth: number;
+  leadWidth: number;
+  ribbonCollapsed: boolean;
   onLayout: (layout: WordcraftLayout | null) => void;
   onError: (error: string | null) => void;
   onLockConflict: (conflicted: boolean) => void;
@@ -78,6 +82,8 @@ export function WordcraftEditor({
     const parsed = wordcraftHostLayoutSchema.safeParse({
       left: leftWidth,
       right: rightWidth,
+      lead: leadWidth,
+      collapsed: ribbonCollapsed,
       theme: {
         background: color('--dl-bg'),
         panel: color('--dl-panel'),
@@ -92,7 +98,7 @@ export function WordcraftEditor({
         JSON.stringify({ MessageId: 'Delayance_HostLayout', Values: parsed.data }),
         new URL(session.actionUrl).origin,
       );
-  }, [session, leftWidth, rightWidth]);
+  }, [session, leftWidth, rightWidth, leadWidth, ribbonCollapsed]);
   const sendLayoutRef = useRef(sendLayout);
   sendLayoutRef.current = sendLayout;
   const [error, setError] = useState<string | null>(null);

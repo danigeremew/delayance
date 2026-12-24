@@ -194,7 +194,25 @@ index 4afd0bb..4c95454 100644
 diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
 --- a/crates/ui-egui/src/ribbon.rs
 +++ b/crates/ui-egui/src/ribbon.rs
-@@ -409,7 +409,7 @@
+@@ -296,12 +296,14 @@
+         }
+     }
+     // Tab strip.
+-    egui::Panel::top("tabs")
++    let strip = egui::Panel::top("tabs")
+-        .exact_size(30.0)
+-        .frame(egui::Frame::NONE.fill(t.tab_strip).inner_margin(egui::Margin { left: 8, right: 10, top: 0, bottom: 0 }))
++        // The host draws the document name in the top margin, above the menus.
++        .exact_size(64.0)
++        .frame(egui::Frame::NONE.fill(t.tab_strip).inner_margin(egui::Margin { left: 8, right: 10, top: 30, bottom: 4 }))
+         .show(ui, |ui| {
+             ui.horizontal_centered(|ui| {
+                 ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
++                crate::embedded::host_chrome(app, ui);
+                 // Share, Editing mode and Comments keep their room; the tabs get what is left of it
+                 // (#897, #2026), and the buttons give up their labels before a tab is drawn over them.
+                 let share = tl!("Share");
+@@ -409,7 +410,7 @@
                              if cut {
                                  let mut job = egui::text::LayoutJob::single_section(
                                      shown.to_string(),
@@ -203,7 +221,7 @@ diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
                                  );
                                  job.wrap = egui::text::TextWrapping {
                                      max_width: (w - plan.pad).max(1.0),
-@@ -424,7 +424,7 @@
+@@ -424,7 +425,7 @@
                                      r.center(),
                                      Align2::CENTER_CENTER,
                                      shown,
@@ -212,3 +230,11 @@ diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
                                      color,
                                  );
                              }
+@@ -479,6 +480,7 @@
+                 });
+             });
+         });
++    crate::embedded::note_tabs(app, ui, strip.response.rect);
+     if app.ui.ribbon_collapsed {
+         return;
+     }
