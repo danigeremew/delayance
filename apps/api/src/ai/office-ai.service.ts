@@ -6,7 +6,13 @@ import {
 } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { buildOfficeMessages, type OfficeAction, type OfficeTurn } from '@delayance/ai-core';
+import {
+  buildOfficeMessages,
+  ProviderError,
+  type LlmMessage,
+  type OfficeAction,
+  type OfficeTurn,
+} from '@delayance/ai-core';
 import type { DocumentAnalysis } from '@delayance/document-model';
 import { extractDocumentAnalysis } from '@delayance/docx-engine';
 import { officeAiRequestSchema, officeTextRevisionSchema } from '@delayance/validation';
@@ -27,6 +33,34 @@ const replySchema = z.object({
   text: z.string().max(100000).default(''),
   citedSourceIds: z.array(z.string().uuid()).max(100).default([]),
 });
+
+/** The same shape as `replySchema`, for providers that can enforce one. */
+function replyJsonSchema(allowed: OfficeAction[]) {
+  const text = { type: 'string' };
+  const paragraph = { type: 'integer' };
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['action', 'answer', 'text', 'target', 'citedSourceIds'],
+    properties: {
+      action: { type: 'string', enum: allowed },
+      answer: text,
+      text,
+      target: {
+        anyOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['from', 'to'],
+            properties: { from: paragraph, to: paragraph },
+          },
+          { type: 'null' },
+        ],
+      },
+      citedSourceIds: { type: 'array', items: text },
+    },
+  };
+}
 
 /** Each line becomes a paragraph in the editor, so blank separator lines are dropped. */
 function paragraphs(text: string): string {
@@ -142,7 +176,7 @@ export class OfficeAiService {
         title: request.instruction.slice(0, 60),
       }));
     if (existing) await this.ai.touchChat(existing, request.instruction);
-    const { adapter, model } = await this.ai.resolveProvider(projectId, userId);
+    const { adapter, model, provider } = await this.ai.resolveProvider(projectId, userId);
     const snapshot = await this.office.download(projectId, documentId);
     const { file } = snapshot;
     const analysis = await extractDocumentAnalysis(file);
@@ -175,31 +209,43 @@ export class OfficeAiService {
       ),
       history,
     });
-    const raw = await adapter
-      .completeStructured(prompt.messages, {
-        model,
-        schemaHint:
-          '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
-      })
-      .catch((error: unknown) => {
-        throw new BadRequestException(
-          error instanceof Error ? error.message : 'Gemini request failed',
-        );
-      });
-    const parsed = replySchema.safeParse(raw);
-    if (!parsed.success)
-      throw new BadRequestException('Gemini returned an invalid text proposal. Retry the request.');
-    const reply = parsed.data;
+    const ask = async (messages: LlmMessage[]) => {
+      try {
+        const raw = await adapter.completeStructured(messages, {
+          model,
+          schemaHint:
+            '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
+          schema: replyJsonSchema(allowed),
+        });
+        return replySchema.safeParse(raw).data ?? null;
+      } catch (error) {
+        if (error instanceof ProviderError && error.kind === 'invalid_reply') return null;
+        throw new BadRequestException(error instanceof Error ? error.message : 'AI request failed');
+      }
+    };
+    // Providers follow a schema with different strictness, so one repair is allowed.
+    const reply =
+      (await ask(prompt.messages)) ??
+      (await ask([
+        ...prompt.messages,
+        {
+          role: 'user',
+          content:
+            'Your previous reply was not valid. Reply again with JSON only, in the requested shape.',
+        },
+      ]));
+    if (!reply)
+      throw new BadRequestException('The AI returned an invalid text proposal. Retry the request.');
     // Only Auto and Edit leave the model a choice; other modes are what the user picked.
     const action =
       allowed.length === 1 ? allowed[0] : (reply.action ?? (mode === 'edit' ? 'edit' : undefined));
-    if (!action) throw new BadRequestException('Gemini did not say what to do. Retry the request.');
+    if (!action) throw new BadRequestException('The AI did not say what to do. Retry the request.');
     if (!allowed.includes(action))
       throw new ForbiddenException('Your role does not allow that change to this document.');
     const resolved = action === 'answer' || action === 'clarify' ? 'ask' : action;
     const editing = action === 'write' || action === 'edit';
     if (editing && !reply.text.trim())
-      throw new BadRequestException('Gemini returned no proposed text. Retry the request.');
+      throw new BadRequestException('The AI returned no proposed text. Retry the request.');
     const selected = request.selectedText.trim() ? request.selectedText : '';
     if (action === 'write' && selected)
       throw new BadRequestException(
@@ -234,7 +280,7 @@ export class OfficeAiService {
         chatId: chat.id,
         mode: resolved,
         model,
-        provider: 'gemini',
+        provider,
         promptSummary: request.instruction,
         answer: reply.answer,
         ops: revision ? [revision] : [],

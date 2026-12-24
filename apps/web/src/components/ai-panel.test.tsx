@@ -36,7 +36,7 @@ describe('AiPanel component', () => {
 
     // Header changes to settings title and active gear indicator
     expect(html).toContain('<h2>AI Settings</h2>');
-    expect(html).toContain('Configure Gemini API key &amp; model');
+    expect(html).toContain('Choose the AI provider, key and model');
     expect(html).toContain('dl-ai-icon-btn is-active');
 
     // Settings card and status
@@ -64,7 +64,8 @@ describe('AiPanel component', () => {
 
     // Policy selector
     expect(html).toContain('id="gemini-policy-select"');
-    expect(html).toContain('Allow external AI (Gemini)');
+    expect(html).toContain('Allow external AI');
+    expect(html).toContain('id="ai-provider-select"');
     expect(html).toContain('Local only (block external calls)');
 
     // Action buttons

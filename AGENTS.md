@@ -31,7 +31,7 @@ Do not implement an item listed as deferred unless the user explicitly brings it
 - **`packages/document-engine`**: Deterministic analysis traversal, citation/reference checks, health rules, and locations.
 - **`packages/docx-engine`**: DOCX analysis extraction, compatibility inspection, and blank-DOCX creation.
 - **`packages/ai-core`**: Provider-independent prompts, context packing, proposed operation generation, and validation.
-- **`packages/provider-adapters`**: Provider adapters (OpenAI, Ollama, OpenAI-compatible, plus stubs for Anthropic, Gemini, OpenRouter).
+- **`packages/provider-adapters`**: Provider adapters (Gemini, OpenAI, Anthropic, and OpenAI-compatible servers such as Ollama or OpenRouter) and their registry.
 - **`packages/design-system`**: UI design tokens and component primitives.
 - **`packages/shared-types`**: Monorepo-wide shared TypeScript interfaces and types.
 - **`packages/validation`**: Shared Zod schemas for request validation, environment configuration, and document operations.

@@ -134,12 +134,10 @@ describe('GeminiAdapter', () => {
     expect(fetch.mock.calls[0]![0]).toContain(':streamGenerateContent?alt=sse');
   });
 
-  it('rejects other providers, missing keys and non-Gemini model IDs before making requests', async () => {
+  it('rejects unknown providers, missing keys and non-Gemini model IDs before making requests', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
-    for (const provider of ['openai', 'ollama', 'openai-compatible', 'anthropic', 'openrouter']) {
-      expect(() => createProvider({ provider, apiKey: 'key' })).toThrow('Only Gemini');
-    }
+    expect(() => createProvider({ provider: 'mystery', apiKey: 'key' })).toThrow('Unknown');
     expect(() => createProvider({ provider: 'gemini' })).toThrow('API key required');
     await expect(
       new GeminiAdapter('key').complete(messages, { model: '../other' }),

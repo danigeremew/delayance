@@ -15,6 +15,15 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: 'review', label: 'Review', hint: 'Review document text and suggest improvements' },
 ];
 
+/** How each provider is referred to in labels, and what its keys look like. */
+const PROVIDER_NAMES: Record<string, { name: string; keyHint: string }> = {
+  gemini: { name: 'Gemini', keyHint: 'AIzaSy...' },
+  openai: { name: 'OpenAI', keyHint: 'sk-...' },
+  anthropic: { name: 'Claude', keyHint: 'sk-ant-...' },
+  'openai-compatible': { name: 'Server', keyHint: 'Leave blank if the server needs none' },
+};
+
+/** Offered before the provider's own list has loaded. */
 const GEMINI_MODELS = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
@@ -302,12 +311,15 @@ export function AiPanel({
     hasCustomApiKey?: boolean;
     hasAccountApiKey?: boolean;
     keySource?: 'account' | 'project' | 'server' | null;
+    providers?: { id: string; label: string }[];
   } | null>(null);
+  const [providerModels, setProviderModels] = useState<string[]>([]);
+  const [serverUrl, setServerUrl] = useState('');
   const [sources, setSources] = useState<SourceRow[]>([]);
   const [menuOpen, setMenuOpen] = useState<'mode' | 'model' | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-3.8-flash');
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const [selectedPolicy, setSelectedPolicy] = useState<'any' | 'local_only'>('any');
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsSuccess, setSettingsSuccess] = useState<string | null>(null);
@@ -411,7 +423,7 @@ export function AiPanel({
           loadChats(),
         ]);
         setSettings(s);
-        setSelectedModel(s.model || 'gemini-3.8-flash');
+        setSelectedModel(s.model);
         setSelectedPolicy((s.policy as 'any' | 'local_only') || 'any');
         setSources(src);
         if (!bootstrapped.current) {
@@ -433,10 +445,31 @@ export function AiPanel({
 
   useEffect(() => {
     if (settings) {
-      setSelectedModel(settings.model || 'gemini-3.8-flash');
+      setSelectedModel(settings.model);
+      setServerUrl(settings.baseUrl ?? '');
       setSelectedPolicy((settings.policy as 'any' | 'local_only') || 'any');
     }
   }, [settings]);
+
+  const providerId = settings?.provider ?? 'gemini';
+  const providerName = PROVIDER_NAMES[providerId]?.name ?? providerId;
+  const ownServer = providerId === 'openai-compatible';
+  const canListModels = Boolean(settings?.hasApiKey);
+
+  useEffect(() => {
+    setProviderModels([]);
+    if (!canListModels) return;
+    let current = true;
+    void apiFetch<{ id: string }[]>(`/projects/${projectId}/ai-settings/models`)
+      .then((models) => {
+        if (current && Array.isArray(models)) setProviderModels(models.map((model) => model.id));
+      })
+      // Viewers cannot list models, and a failure leaves the model field usable.
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [projectId, providerId, canListModels, settings?.baseUrl, settings?.keySource]);
 
   useEffect(() => {
     const el = listRef.current;
@@ -464,6 +497,25 @@ export function AiPanel({
     }
   };
 
+  const changeProvider = async (provider: string) => {
+    setSettingsSaving(true);
+    setSettingsSuccess(null);
+    setSettingsError(null);
+    try {
+      const updated = await apiFetch<NonNullable<typeof settings>>(
+        `/projects/${projectId}/ai-settings`,
+        { method: 'PUT', body: JSON.stringify({ provider }) },
+      );
+      setSettings(updated);
+      setApiKeyInput('');
+      setError(null);
+    } catch (e) {
+      setSettingsError(e instanceof Error ? e.message : 'Could not change provider');
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+
   const saveSettings = async (opts?: { clearApiKey?: boolean; scope?: 'account' | 'project' }) => {
     setSettingsSaving(true);
     setSettingsSuccess(null);
@@ -474,35 +526,33 @@ export function AiPanel({
         policy?: 'any' | 'local_only';
         apiKey?: string | null;
         apiKeyScope?: 'account' | 'project';
+        baseUrl?: string | null;
       } = {
         model: selectedModel.trim() || undefined,
         policy: selectedPolicy,
       };
+      if (ownServer && serverUrl.trim() !== (settings?.baseUrl ?? ''))
+        payload.baseUrl = serverUrl.trim() || null;
 
       if (opts?.clearApiKey) {
         payload.apiKey = null;
         payload.apiKeyScope = opts.scope ?? 'account';
       } else if (apiKeyInput.trim()) {
         payload.apiKey = apiKeyInput.trim();
-        payload.apiKeyScope = 'account';
+        // A custom server's key belongs to the project that names the server.
+        payload.apiKeyScope = ownServer ? 'project' : 'account';
       }
 
-      const updated = await apiFetch<{
-        provider: string;
-        model: string;
-        policy: string;
-        baseUrl: string | null;
-        hasApiKey: boolean;
-        hasCustomApiKey?: boolean;
-        hasAccountApiKey?: boolean;
-        keySource?: 'account' | 'project' | 'server' | null;
-      }>(`/projects/${projectId}/ai-settings`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
+      const updated = await apiFetch<NonNullable<typeof settings>>(
+        `/projects/${projectId}/ai-settings`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        },
+      );
 
       setSettings(updated);
-      setSelectedModel(updated.model || 'gemini-3.8-flash');
+      setSelectedModel(updated.model);
       setSelectedPolicy((updated.policy as 'any' | 'local_only') || 'any');
       setApiKeyInput('');
       setShowApiKey(false);
@@ -510,7 +560,9 @@ export function AiPanel({
         opts?.clearApiKey
           ? 'Saved API key removed.'
           : payload.apiKey
-            ? 'Gemini API key saved for all your projects.'
+            ? payload.apiKeyScope === 'account'
+              ? `${providerName} API key saved for all your projects.`
+              : 'Server key saved for this project.'
             : 'Settings saved successfully.',
       );
       setError(null);
@@ -924,9 +976,9 @@ export function AiPanel({
         method: 'POST',
         body: '{}',
       });
-      setSettingsSuccess(`Gemini connection works with ${result.model}.`);
+      setSettingsSuccess(`${providerName} connection works with ${result.model}.`);
     } catch (cause) {
-      setSettingsError(cause instanceof Error ? cause.message : 'Gemini connection failed');
+      setSettingsError(cause instanceof Error ? cause.message : 'AI connection failed');
     } finally {
       setSettingsSaving(false);
     }
@@ -937,8 +989,13 @@ export function AiPanel({
   const openTabs = openTabIds
     .map((id) => chats.find((c) => c.id === id))
     .filter((c): c is Chat => Boolean(c));
+  const knownModels = providerModels.length
+    ? providerModels
+    : providerId === 'gemini'
+      ? GEMINI_MODELS
+      : [];
   const modelOptions = Array.from(
-    new Set([...(settings?.model ? [settings.model] : []), ...GEMINI_MODELS]),
+    new Set([...(settings?.model ? [settings.model] : []), ...knownModels]),
   );
 
   return (
@@ -948,7 +1005,7 @@ export function AiPanel({
           <span className="dl-ai-header-mark" aria-hidden="true" />
           <div>
             <h2>{showSettings ? 'AI Settings' : 'Assistant'}</h2>
-            <p>{showSettings ? 'Configure Gemini API key & model' : activeMode.hint}</p>
+            <p>{showSettings ? 'Choose the AI provider, key and model' : activeMode.hint}</p>
           </div>
         </div>
         <div className="dl-ai-header-actions">
@@ -1054,7 +1111,9 @@ export function AiPanel({
 
       {!showSettings && !showHistory && settings && !settings.hasApiKey ? (
         <div className="dl-ai-banner dl-ai-banner-warn flex items-center justify-between">
-          <span>Gemini API key is required.</span>
+          <span>
+            {ownServer ? 'The AI server is not set up.' : `${providerName} API key is required.`}
+          </span>
           <button
             type="button"
             className="dl-ai-banner-action"
@@ -1072,9 +1131,9 @@ export function AiPanel({
         <div className="dl-ai-settings">
           <p className="dl-ai-settings-description">
             AI context: your prompt, earlier messages in this chat, saved document text, selection,
-            and relevant project context are sent to the configured Gemini service. Chats are
-            visible only to you. Write and Edit appear as a preview in the document; accepting a
-            preview saves it. Ask and Review stay in this sidebar.
+            and relevant project context are sent to the configured AI provider. Chats are visible
+            only to you. Write and Edit appear as a preview in the document; accepting a preview
+            saves it. Ask and Review stay in this sidebar.
           </p>
           <div className="dl-ai-settings-card">
             <div className="flex items-center justify-between">
@@ -1084,23 +1143,25 @@ export function AiPanel({
               {settings?.hasApiKey ? (
                 <span className="dl-ai-status-badge is-active">
                   <span className="dl-ai-status-dot" />
-                  API Key Configured
+                  {ownServer ? 'Server Configured' : 'API Key Configured'}
                 </span>
               ) : (
                 <span className="dl-ai-status-badge is-warning">
                   <span className="dl-ai-status-dot" />
-                  No API Key
+                  {ownServer ? 'No Server' : 'No API Key'}
                 </span>
               )}
             </div>
             <p className="dl-ai-settings-description">
-              {settings?.hasApiKey
-                ? settings.hasAccountApiKey
-                  ? 'Your account key is active across your projects (stored encrypted).'
-                  : settings.hasCustomApiKey
-                    ? 'Existing project key active (stored encrypted).'
-                    : 'Server default Gemini key active.'
-                : 'A Google Gemini API key is required to use AI features.'}
+              {ownServer
+                ? 'The project owner sets the server address and, if needed, its key.'
+                : settings?.hasApiKey
+                  ? settings.hasAccountApiKey
+                    ? 'Your account key is active across your projects (stored encrypted).'
+                    : settings.hasCustomApiKey
+                      ? 'Existing project key active (stored encrypted).'
+                      : 'Server default Gemini key active.'
+                  : `A ${providerName} API key is required to use AI features.`}
             </p>
           </div>
 
@@ -1124,10 +1185,47 @@ export function AiPanel({
             className="dl-ai-settings-form"
           >
             <div className="dl-ai-settings-field">
-              <label htmlFor="gemini-api-key">Gemini API Key</label>
+              <label htmlFor="ai-provider-select">Provider</label>
+              <select
+                id="ai-provider-select"
+                value={providerId}
+                disabled={settingsSaving}
+                onChange={(e) => void changeProvider(e.target.value)}
+                className="dl-ai-select"
+              >
+                {(settings?.providers ?? [{ id: 'gemini', label: 'Google Gemini' }]).map(
+                  (provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.label}
+                    </option>
+                  ),
+                )}
+              </select>
+              <span className="dl-field-hint">Applies to everyone on this project.</span>
+            </div>
+
+            {ownServer ? (
+              <div className="dl-ai-settings-field">
+                <label htmlFor="ai-server-url">Server URL</label>
+                <input
+                  id="ai-server-url"
+                  type="url"
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                  placeholder="https://openrouter.ai/api/v1"
+                />
+                <span className="dl-field-hint">
+                  Only the project owner can change this. Changing it removes the saved server key.
+                </span>
+              </div>
+            ) : null}
+
+            <div className="dl-ai-settings-field">
+              <label htmlFor="gemini-api-key">{providerName} API Key</label>
               <span className="dl-field-hint">
-                Saved to your account for all your projects, including after browser restarts. Leave
-                blank to keep the saved key.
+                {ownServer
+                  ? 'Saved to this project only. Leave blank to keep the saved key.'
+                  : 'Saved to your account for all your projects, including after browser restarts. Leave blank to keep the saved key.'}
               </span>
               <div className="dl-ai-settings-input-row">
                 <input
@@ -1143,7 +1241,9 @@ export function AiPanel({
                     setApiKeyInput(e.target.value);
                   }}
                   placeholder={
-                    settings?.hasApiKey ? 'Key saved — leave blank to keep it' : 'AIzaSy...'
+                    settings?.hasAccountApiKey || settings?.hasCustomApiKey
+                      ? 'Key saved — leave blank to keep it'
+                      : PROVIDER_NAMES[providerId]?.keyHint
                   }
                   autoComplete="off"
                   spellCheck={false}
@@ -1194,13 +1294,13 @@ export function AiPanel({
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="dl-ai-select"
               >
-                {GEMINI_MODELS.map((m) => (
+                {knownModels.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
                 ))}
-                {!GEMINI_MODELS.includes(selectedModel) ? (
-                  <option value={selectedModel}>{selectedModel}</option>
+                {!knownModels.includes(selectedModel) ? (
+                  <option value={selectedModel}>{selectedModel || 'Choose a model'}</option>
                 ) : null}
               </select>
             </div>
@@ -1211,10 +1311,10 @@ export function AiPanel({
                 id="gemini-custom-model"
                 value={selectedModel}
                 onChange={(event) => setSelectedModel(event.target.value)}
-                placeholder="gemini-3.8-flash"
+                placeholder={providerId === 'gemini' ? 'gemini-3.8-flash' : 'Model ID'}
               />
               <span className="dl-field-hint">
-                Use the exact text model ID from Google AI Studio. Save settings before testing.
+                Use the exact text model ID from the provider. Save settings before testing.
               </span>
             </div>
 
@@ -1226,11 +1326,11 @@ export function AiPanel({
                 onChange={(e) => setSelectedPolicy(e.target.value as 'any' | 'local_only')}
                 className="dl-ai-select"
               >
-                <option value="any">Allow external AI (Gemini)</option>
+                <option value="any">Allow external AI</option>
                 <option value="local_only">Local only (block external calls)</option>
               </select>
               <span className="dl-field-hint">
-                If local-only, external requests to Gemini are blocked.
+                If local-only, only a server on a private network address can be used.
               </span>
             </div>
 

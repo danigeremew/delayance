@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { applyOperation } from '@delayance/document-engine';
 import {
   buildIntentClassificationMessages,
@@ -19,8 +19,14 @@ import {
   type AiMode,
   type IntentClassification,
 } from '@delayance/ai-core';
-import { createProvider } from '@delayance/provider-adapters';
-import { aiSettingsSchema } from '@delayance/validation';
+import {
+  createProvider,
+  parseBaseUrl,
+  PROVIDERS,
+  providerInfo,
+  type ProviderInfo,
+} from '@delayance/provider-adapters';
+import { aiSettingsSchema, geminiModelSchema } from '@delayance/validation';
 import { documentSchema, type Document } from '@delayance/document-model';
 import type { ProjectRole } from '@delayance/shared-types';
 import { AppConfigService } from '../config/app-config.service';
@@ -28,6 +34,7 @@ import { decryptSecret, encryptSecret } from '../crypto/secrets';
 import { DatabaseService } from '../database/database.service';
 import {
   aiChats,
+  aiCredentials,
   aiProposals,
   comments,
   projectAiSettings,
@@ -55,120 +62,207 @@ export class AiService {
     private readonly documents: DocumentsService,
   ) {}
 
-  private async accountKey(userId?: string) {
-    if (!userId) return null;
-    const user = await this.database.db.query.users.findFirst({
-      where: eq(users.id, userId),
-      columns: { encryptedGeminiApiKey: true },
+  private async credential(owner: { userId: string } | { projectId: string }, provider: string) {
+    const row = await this.database.db.query.aiCredentials.findFirst({
+      where: and(
+        'userId' in owner
+          ? eq(aiCredentials.userId, owner.userId)
+          : eq(aiCredentials.projectId, owner.projectId),
+        eq(aiCredentials.provider, provider),
+      ),
     });
-    return user?.encryptedGeminiApiKey ?? null;
+    return row?.encryptedKey ?? null;
   }
 
-  async getSettings(projectId: string, userId?: string) {
+  /** The project's chosen provider and model, with the stored keys that could serve it. */
+  private async selection(projectId: string, userId?: string, providerId?: string) {
     const row = await this.database.db.query.projectAiSettings.findFirst({
       where: eq(projectAiSettings.projectId, projectId),
     });
-    const gemini = row?.provider === 'gemini' ? row : undefined;
-    const accountKey = await this.accountKey(userId);
+    const stored = PROVIDERS.find((item) => item.id === row?.provider)?.id ?? 'gemini';
+    const info: ProviderInfo = providerInfo(providerId ?? stored);
+    const model =
+      (row?.provider === info.id && row.model) ||
+      (info.id === 'gemini' ? this.config.env.GEMINI_MODEL : (info.defaultModel ?? ''));
+    // A key for a project's own server is never taken from, or sent for, an account.
+    const accountKey =
+      userId && !info.customBaseUrl ? await this.credential({ userId }, info.id) : null;
+    const projectKey = await this.credential({ projectId }, info.id);
+    const serverKey = info.id === 'gemini' ? this.config.env.GEMINI_API_KEY : undefined;
+    return { row, info, model, accountKey, projectKey, serverKey };
+  }
+
+  async getSettings(projectId: string, userId?: string) {
+    const { row, info, model, accountKey, projectKey, serverKey } = await this.selection(
+      projectId,
+      userId,
+    );
+    const hasKey = Boolean(accountKey || projectKey || serverKey);
     return {
       projectId,
       policy: row?.policy ?? 'any',
-      provider: 'gemini',
-      model: gemini?.model ?? this.config.env.GEMINI_MODEL,
-      baseUrl: null,
-      hasApiKey: Boolean(accountKey || gemini?.encryptedApiKey || this.config.env.GEMINI_API_KEY),
+      provider: info.id,
+      model,
+      baseUrl: row?.baseUrl ?? null,
+      /** False while a required key or server address is missing. */
+      hasApiKey: info.customBaseUrl ? Boolean(row?.baseUrl) : hasKey,
       hasAccountApiKey: Boolean(accountKey),
-      keySource: accountKey
-        ? 'account'
-        : gemini?.encryptedApiKey
-          ? 'project'
-          : this.config.env.GEMINI_API_KEY
-            ? 'server'
-            : null,
-      hasCustomApiKey: Boolean(gemini?.encryptedApiKey),
+      keySource: accountKey ? 'account' : projectKey ? 'project' : serverKey ? 'server' : null,
+      hasCustomApiKey: Boolean(projectKey),
+      providers: PROVIDERS,
     };
   }
 
-  async putSettings(projectId: string, input: unknown, userId?: string) {
+  private async storeKey(
+    owner: { userId: string } | { projectId: string },
+    provider: string,
+    apiKey: string | null,
+  ) {
+    const column = 'userId' in owner ? aiCredentials.userId : aiCredentials.projectId;
+    const id = 'userId' in owner ? owner.userId : owner.projectId;
+    if (apiKey) {
+      const encryptedKey = encryptSecret(apiKey, this.config.env.SECRETS_ENCRYPTION_KEY);
+      await this.database.db
+        .insert(aiCredentials)
+        .values({ ...owner, provider, encryptedKey })
+        .onConflictDoUpdate({
+          target: [column, aiCredentials.provider],
+          set: { encryptedKey, updatedAt: new Date() },
+        });
+    } else {
+      await this.database.db
+        .delete(aiCredentials)
+        .where(and(eq(column, id), eq(aiCredentials.provider, provider)));
+    }
+    if (provider !== 'gemini') return;
+    // The pre-credentials columns must not keep a copy of a replaced or removed key.
+    if ('userId' in owner)
+      await this.database.db
+        .update(users)
+        .set({ encryptedGeminiApiKey: null, updatedAt: new Date() })
+        .where(eq(users.id, owner.userId));
+    else
+      await this.database.db
+        .update(projectAiSettings)
+        .set({ encryptedApiKey: null })
+        .where(eq(projectAiSettings.projectId, owner.projectId));
+  }
+
+  async putSettings(projectId: string, input: unknown, userId?: string, role?: ProjectRole) {
     const parsed = aiSettingsSchema.safeParse(input);
-    if (!parsed.success) throw new BadRequestException('Invalid Gemini settings');
+    if (!parsed.success) throw new BadRequestException('Invalid AI settings');
     const settings = parsed.data;
-    if (settings.apiKeyScope === 'account' && !userId)
-      throw new BadRequestException('An authenticated account is required to save an account key');
-    const accountScope = settings.apiKeyScope === 'account';
     const existing = await this.database.db.query.projectAiSettings.findFirst({
       where: eq(projectAiSettings.projectId, projectId),
     });
-    const gemini = existing?.provider === 'gemini' ? existing : undefined;
-    const encryptedApiKey =
-      accountScope || settings.apiKey === undefined
-        ? (gemini?.encryptedApiKey ?? null)
-        : settings.apiKey
-          ? encryptSecret(settings.apiKey, this.config.env.SECRETS_ENCRYPTION_KEY)
-          : null;
+    const current = PROVIDERS.find((item) => item.id === existing?.provider)?.id ?? 'gemini';
+    const info = providerInfo(settings.provider ?? current);
+    const model =
+      settings.model ??
+      (existing?.provider === info.id
+        ? existing.model
+        : info.id === 'gemini'
+          ? this.config.env.GEMINI_MODEL
+          : (info.defaultModel ?? ''));
+    if (info.id === 'gemini' && !geminiModelSchema.safeParse(model).success)
+      throw new BadRequestException('Use a Gemini model ID');
+
+    const baseUrl = settings.baseUrl === undefined ? (existing?.baseUrl ?? null) : settings.baseUrl;
+    const movesServer = baseUrl !== (existing?.baseUrl ?? null);
+    const setsServerKey = info.customBaseUrl && settings.apiKey !== undefined;
+    if ((movesServer || setsServerKey) && role !== 'owner')
+      throw new ForbiddenException('Only the project owner can set the AI server and its key');
+    if (movesServer && baseUrl) {
+      try {
+        parseBaseUrl(baseUrl);
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : 'Invalid URL');
+      }
+    }
+    const accountScope = settings.apiKeyScope === 'account' && !info.customBaseUrl;
+    if (accountScope && !userId)
+      throw new BadRequestException('An authenticated account is required to save an account key');
+
     const values = {
       projectId,
-      provider: 'gemini',
-      model: settings.model ?? gemini?.model ?? this.config.env.GEMINI_MODEL,
+      provider: info.id,
+      model,
       policy: settings.policy ?? existing?.policy ?? ('any' as const),
-      baseUrl: null,
-      encryptedApiKey,
+      baseUrl,
       updatedAt: new Date(),
     };
     await this.database.db
       .insert(projectAiSettings)
       .values(values)
-      .onConflictDoUpdate({
-        target: projectAiSettings.projectId,
-        set: {
-          ...values,
-          // Preserve the current database value when a request only changes model/policy.
-          encryptedApiKey:
-            accountScope || settings.apiKey === undefined
-              ? sql`case when ${projectAiSettings.provider} = 'gemini' then ${projectAiSettings.encryptedApiKey} else null end`
-              : encryptedApiKey,
-        },
-      });
-    if (accountScope && settings.apiKey !== undefined) {
-      await this.database.db
-        .update(users)
-        .set({
-          encryptedGeminiApiKey: settings.apiKey
-            ? encryptSecret(settings.apiKey, this.config.env.SECRETS_ENCRYPTION_KEY)
-            : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, userId!));
-    }
+      .onConflictDoUpdate({ target: projectAiSettings.projectId, set: values });
+    // A key saved for one server is not sent to another.
+    if (movesServer && !setsServerKey)
+      await this.storeKey({ projectId }, 'openai-compatible', null);
+    if (settings.apiKey !== undefined)
+      await this.storeKey(
+        accountScope ? { userId: userId! } : { projectId },
+        info.id,
+        settings.apiKey,
+      );
     return this.getSettings(projectId, userId);
   }
 
-  async resolveProvider(projectId: string, userId?: string) {
-    const settings = await this.database.db.query.projectAiSettings.findFirst({
-      where: eq(projectAiSettings.projectId, projectId),
-    });
-    if (settings?.policy === 'local_only') {
+  private async adapterFor(projectId: string, userId?: string, providerId?: string) {
+    const { row, info, model, accountKey, projectKey, serverKey } = await this.selection(
+      projectId,
+      userId,
+      providerId,
+    );
+    const localOnly = row?.policy === 'local_only';
+    if (localOnly && !info.customBaseUrl) {
       throw new ForbiddenException(
-        'This project allows local AI only. An editor must allow external AI in project settings before using Gemini.',
+        `This project allows local AI only. An editor must allow external AI in project settings before using ${info.label}.`,
       );
     }
-    const gemini = settings?.provider === 'gemini' ? settings : undefined;
-    const encryptedKey = (await this.accountKey(userId)) || gemini?.encryptedApiKey;
+    const encryptedKey = accountKey || projectKey;
     const apiKey = encryptedKey
       ? decryptSecret(encryptedKey, this.config.env.SECRETS_ENCRYPTION_KEY)
-      : this.config.env.GEMINI_API_KEY;
-    if (!apiKey) {
+      : serverKey;
+    if (info.keyRequired && !apiKey) {
       throw new BadRequestException(
-        'Gemini is not configured. Set GEMINI_API_KEY on the API server or configure a Gemini API key in AI settings.',
+        `${info.label} is not configured. ${
+          info.id === 'gemini'
+            ? 'Set GEMINI_API_KEY on the API server or configure a Gemini API key in AI settings.'
+            : 'Add your API key in AI settings.'
+        }`,
       );
     }
-    return {
-      adapter: createProvider({ provider: 'gemini', apiKey }),
-      model: gemini?.model ?? this.config.env.GEMINI_MODEL,
-      provider: 'gemini',
-      policy: 'any' as const,
-      external: true,
-    };
+    try {
+      const adapter = createProvider({
+        provider: info.id,
+        apiKey,
+        baseUrl: row?.baseUrl,
+        network: {
+          allowPrivate: this.config.env.AI_ALLOW_PRIVATE_BASE_URLS,
+          requirePrivate: localOnly,
+        },
+      });
+      return { adapter, model, provider: info.id, policy: row?.policy ?? ('any' as const) };
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'AI setup failed');
+    }
+  }
+
+  async resolveProvider(projectId: string, userId?: string) {
+    const resolved = await this.adapterFor(projectId, userId);
+    if (!resolved.model) throw new BadRequestException('Choose a model in AI settings.');
+    return { ...resolved, external: !resolved.adapter.isLocal };
+  }
+
+  async listModels(projectId: string, userId: string) {
+    const { adapter } = await this.adapterFor(projectId, userId);
+    try {
+      return await adapter.listModels();
+    } catch (error) {
+      throw new BadRequestException(
+        error instanceof Error ? error.message : 'Could not list models',
+      );
+    }
   }
 
   /** Chats and their replies are private to the person who started them. */

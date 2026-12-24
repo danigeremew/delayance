@@ -127,10 +127,19 @@ export const geminiModelSchema = z
   .trim()
   .regex(/^gemini-[a-zA-Z0-9._-]+$/, 'Use a Gemini model ID');
 
+export const aiProviderSchema = z.enum(['gemini', 'openai', 'anthropic', 'openai-compatible']);
+
+export const aiModelSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9][\w.:/@-]{0,199}$/, 'Enter a model ID');
+
 export const aiSettingsSchema = z
   .object({
-    provider: z.literal('gemini').optional(),
-    model: geminiModelSchema.optional(),
+    provider: aiProviderSchema.optional(),
+    model: aiModelSchema.optional(),
+    /** Only for an OpenAI-compatible server, and only the project owner may change it. */
+    baseUrl: z.string().trim().max(500).url().nullable().optional(),
     policy: z.enum(['any', 'local_only']).optional(),
     apiKey: z.string().trim().min(1).nullable().optional(),
     apiKeyScope: z.enum(['project', 'account']).optional(),
@@ -175,6 +184,11 @@ export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   GEMINI_API_KEY: z.string().trim().optional(),
   GEMINI_MODEL: geminiModelSchema.default('gemini-3.8-flash'),
+  /** Lets an OpenAI-compatible provider reach loopback or private addresses, such as Ollama. */
+  AI_ALLOW_PRIVATE_BASE_URLS: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
   API_PORT: z.coerce.number().default(48722),
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().min(1),

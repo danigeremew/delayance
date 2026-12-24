@@ -9,6 +9,7 @@ import {
   integer,
   boolean,
   bigint,
+  unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
@@ -327,6 +328,24 @@ export const projectAiSettings = pgTable('project_ai_settings', {
   encryptedApiKey: text('encrypted_api_key'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+/** Encrypted provider keys. Exactly one of `userId` and `projectId` owns each row. */
+export const aiCredentials = pgTable(
+  'ai_credentials',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull(),
+    encryptedKey: text('encrypted_key').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('ai_credentials_user_provider').on(table.userId, table.provider),
+    unique('ai_credentials_project_provider').on(table.projectId, table.provider),
+  ],
+);
 
 export const aiProposalStatusEnum = pgEnum('ai_proposal_status', [
   'pending',

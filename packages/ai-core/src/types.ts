@@ -69,22 +69,49 @@ export interface CompleteOptions {
   model: string;
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
 }
 
 export interface StructuredCompleteOptions extends CompleteOptions {
   schemaHint: string;
+  /** JSON Schema of the reply, for providers that can enforce one. */
+  schema?: Record<string, unknown>;
+}
+
+export interface ProviderModel {
+  id: string;
+  name: string;
+}
+
+export type ProviderErrorKind =
+  | 'auth'
+  | 'access'
+  | 'model'
+  | 'quota'
+  | 'unavailable'
+  | 'timeout'
+  | 'network'
+  | 'truncated'
+  | 'blocked'
+  | 'invalid_reply'
+  | 'request';
+
+/** A provider failure with a message that is safe to show: it never carries provider content. */
+export class ProviderError extends Error {
+  constructor(
+    readonly kind: ProviderErrorKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ProviderError';
+  }
 }
 
 export interface AiProvider {
   readonly name: string;
   readonly isLocal: boolean;
   complete(messages: LlmMessage[], options: CompleteOptions): Promise<string>;
-  completeStructured(
-    messages: LlmMessage[],
-    options: StructuredCompleteOptions,
-  ): Promise<unknown>;
-  stream?(
-    messages: LlmMessage[],
-    options: CompleteOptions,
-  ): AsyncIterable<string>;
+  completeStructured(messages: LlmMessage[], options: StructuredCompleteOptions): Promise<unknown>;
+  listModels(signal?: AbortSignal): Promise<ProviderModel[]>;
+  stream?(messages: LlmMessage[], options: CompleteOptions): AsyncIterable<string>;
 }

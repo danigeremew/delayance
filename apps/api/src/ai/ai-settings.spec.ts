@@ -5,6 +5,7 @@ import { DatabaseService } from '../database/database.service';
 import { DocumentsService } from '../documents/documents.service';
 import { createProjectSchema } from '../common/dto';
 import { aiSettingsSchema } from '@delayance/validation';
+import { PROVIDERS } from '@delayance/provider-adapters';
 import { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { decryptSecret, encryptSecret } from '../crypto/secrets';
@@ -13,54 +14,41 @@ type Settings = {
   provider: string;
   model: string;
   policy: 'any' | 'local_only';
-  encryptedApiKey: string | null;
+  baseUrl?: string | null;
 };
 const encryptionKey = 'a'.repeat(64);
-function setup(row?: Settings, key = 'server-key', accountKeys = new Map<string, string | null>()) {
+
+/** Keys by `owner:provider`, where the owner is a user or project ID. */
+type Keys = Map<string, string>;
+
+function setup(row?: Settings, key = 'server-key', keys: Keys = new Map()) {
   const dialect = new PgDialect();
-  const userIdFrom = (where: SQL) => String(dialect.sqlToQuery(where).params[0]);
+  const params = (where: SQL) => dialect.sqlToQuery(where).params as string[];
   let currentRow = row;
-  const findFirst = vi.fn().mockImplementation(() => Promise.resolve(currentRow));
-  const insert = vi.fn().mockReturnValue({
-    values: vi.fn().mockImplementation((_val) => ({
-      onConflictDoUpdate: vi.fn().mockImplementation(({ set }) => {
-        currentRow = {
-          provider: set.provider,
-          model: set.model,
-          policy: set.policy,
-          encryptedApiKey:
-            set.encryptedApiKey instanceof SQL
-              ? currentRow?.provider === 'gemini'
-                ? currentRow.encryptedApiKey
-                : null
-              : set.encryptedApiKey,
-        };
-        return Promise.resolve();
-      }),
-    })),
-  });
-  const service = new AiService(
+  const insert = vi.fn().mockImplementation(() => ({
+    values: (values: Record<string, string>) => ({
+      onConflictDoUpdate: async () => {
+        if (values.encryptedKey)
+          keys.set(`${values.userId ?? values.projectId}:${values.provider}`, values.encryptedKey);
+        else currentRow = values as unknown as Settings;
+      },
+    }),
+  }));
+  return new AiService(
     {
       db: {
         query: {
-          projectAiSettings: { findFirst },
-          users: {
-            findFirst: vi.fn().mockImplementation(({ where }) =>
-              Promise.resolve({
-                encryptedGeminiApiKey: accountKeys.get(userIdFrom(where)) ?? null,
-              }),
-            ),
+          projectAiSettings: { findFirst: async () => currentRow },
+          aiCredentials: {
+            findFirst: async ({ where }: { where: SQL }) => {
+              const found = keys.get(params(where).join(':'));
+              return found ? { encryptedKey: found } : undefined;
+            },
           },
         },
         insert,
-        update: vi.fn().mockReturnValue({
-          set: (values: { encryptedGeminiApiKey: string | null }) => ({
-            where: (where: SQL) => {
-              accountKeys.set(userIdFrom(where), values.encryptedGeminiApiKey);
-              return Promise.resolve();
-            },
-          }),
-        }),
+        delete: () => ({ where: async (where: SQL) => void keys.delete(params(where).join(':')) }),
+        update: () => ({ set: () => ({ where: async () => undefined }) }),
       },
     } as unknown as DatabaseService,
     {
@@ -68,14 +56,17 @@ function setup(row?: Settings, key = 'server-key', accountKeys = new Map<string,
         GEMINI_API_KEY: key,
         GEMINI_MODEL: 'gemini-2.5-flash',
         SECRETS_ENCRYPTION_KEY: encryptionKey,
+        AI_ALLOW_PRIVATE_BASE_URLS: false,
       },
     } as unknown as AppConfigService,
     {} as DocumentsService,
   );
-  return service;
 }
 
-describe('Gemini project settings', () => {
+const stored = (entries: [string, string][]): Keys =>
+  new Map(entries.map(([owner, value]) => [owner, encryptSecret(value, encryptionKey)]));
+
+describe('AI project settings', () => {
   it('creates projects without AI setup and rejects old provider payloads', () => {
     expect(createProjectSchema.parse({ name: 'New project' })).toEqual({
       name: 'New project',
@@ -88,16 +79,11 @@ describe('Gemini project settings', () => {
       }).success,
     ).toBe(false);
   });
-  it('rejects other providers, endpoints and models in settings', () => {
-    for (const input of [
-      { provider: 'openai' },
-      { baseUrl: 'https://example.test' },
-      { model: 'llama3.2' },
-    ]) {
+  it('rejects unknown providers and malformed models or server URLs', () => {
+    for (const input of [{ provider: 'mystery' }, { baseUrl: 'not a url' }, { model: '../x y' }])
       expect(aiSettingsSchema.safeParse(input).success).toBe(false);
-    }
     expect(
-      aiSettingsSchema.safeParse({ provider: 'gemini', model: 'gemini-2.5-pro' }).success,
+      aiSettingsSchema.safeParse({ provider: 'anthropic', model: 'claude-opus-5-6' }).success,
     ).toBe(true);
   });
   it('uses server defaults without exposing the key', async () => {
@@ -111,38 +97,18 @@ describe('Gemini project settings', () => {
       hasCustomApiKey: false,
       hasAccountApiKey: false,
       keySource: 'server',
+      providers: PROVIDERS,
     });
   });
-  it('ignores legacy models and credentials, preserving local-only policy', async () => {
-    const service = setup(
-      {
-        provider: 'ollama',
-        model: 'llama3.2',
-        policy: 'local_only',
-        encryptedApiKey: 'legacy-key',
-      },
-      '',
-    );
+  it('reads an unsupported stored provider as Gemini, keeping local-only policy', async () => {
+    const service = setup({ provider: 'ollama', model: 'llama3.2', policy: 'local_only' }, '');
     expect(await service.getSettings('project')).toMatchObject({
       provider: 'gemini',
       model: 'gemini-2.5-flash',
       policy: 'local_only',
       hasApiKey: false,
     });
-    await expect(service['resolveProvider']('project')).rejects.toThrow('local AI only');
-  });
-  it('resolves legacy external projects through Gemini using the server key', async () => {
-    const service = setup({
-      provider: 'openai',
-      model: 'gpt-4o',
-      policy: 'any',
-      encryptedApiKey: 'invalid-old-key',
-    });
-    expect(await service['resolveProvider']('project')).toMatchObject({
-      provider: 'gemini',
-      model: 'gemini-2.5-flash',
-      external: true,
-    });
+    await expect(service.resolveProvider('project')).rejects.toThrow('local AI only');
   });
   it('fails clearly when no Gemini key is configured', async () => {
     await expect(setup(undefined, '')['resolveProvider']('project')).rejects.toThrow(
@@ -151,15 +117,11 @@ describe('Gemini project settings', () => {
   });
   it('supports an encrypted project Gemini key without a server key', async () => {
     const service = setup(
-      {
-        provider: 'gemini',
-        model: 'gemini-2.5-pro',
-        policy: 'any',
-        encryptedApiKey: encryptSecret('project-key', encryptionKey),
-      },
+      { provider: 'gemini', model: 'gemini-2.5-pro', policy: 'any' },
       '',
+      stored([['project:gemini', 'project-key']]),
     );
-    expect(await service['resolveProvider']('project')).toMatchObject({
+    expect(await service.resolveProvider('project')).toMatchObject({
       provider: 'gemini',
       model: 'gemini-2.5-pro',
     });
@@ -168,147 +130,94 @@ describe('Gemini project settings', () => {
       hasCustomApiKey: true,
     });
   });
-  it('persists an encrypted account key across projects and service reloads, isolated by user', async () => {
-    const keys = new Map<string, string | null>();
+
+  it('keeps one account key per provider, isolated by user', async () => {
+    const keys: Keys = new Map();
     const service = setup(undefined, '', keys);
     const saved = await service.putSettings(
-      'first-project',
-      {
-        apiKey: 'personal-test-key',
-        apiKeyScope: 'account',
-      },
+      'project',
+      { apiKey: 'personal-test-key', apiKeyScope: 'account' },
       'writer',
     );
-    expect(saved).toMatchObject({
-      hasApiKey: true,
-      hasAccountApiKey: true,
-      hasCustomApiKey: false,
-      keySource: 'account',
-    });
+    expect(saved).toMatchObject({ hasApiKey: true, keySource: 'account' });
     expect(JSON.stringify(saved)).not.toContain('personal-test-key');
-    expect(keys.get('writer')).not.toBe('personal-test-key');
-    expect(decryptSecret(keys.get('writer')!, encryptionKey)).toBe('personal-test-key');
-
-    const reloaded = setup(undefined, '', keys);
-    expect(await reloaded.getSettings('another-project', 'writer')).toMatchObject({
-      hasApiKey: true,
-      keySource: 'account',
-    });
-    await expect(reloaded.resolveProvider('another-project', 'writer')).resolves.toMatchObject({
-      provider: 'gemini',
-    });
-    expect(await reloaded.getSettings('another-project', 'other-user')).toMatchObject({
-      hasApiKey: false,
-    });
-    await expect(reloaded.resolveProvider('another-project', 'other-user')).rejects.toThrow(
+    expect(decryptSecret(keys.get('writer:gemini')!, encryptionKey)).toBe('personal-test-key');
+    await expect(service.resolveProvider('project', 'other-user')).rejects.toThrow(
       'Set GEMINI_API_KEY',
     );
-    await reloaded.putSettings('another-project', { model: 'gemini-3.8-flash' }, 'writer');
-    expect(await reloaded.getSettings('first-project', 'writer')).toMatchObject({
-      hasAccountApiKey: true,
-    });
-    await reloaded.putSettings(
-      'another-project',
-      { apiKey: null, apiKeyScope: 'account' },
-      'writer',
-    );
-    expect(await service.getSettings('first-project', 'writer')).toMatchObject({
-      hasApiKey: false,
-    });
-  });
 
-  it('preserves project keys on model-only saves and blocks account keys under local-only policy', async () => {
-    const row: Settings = {
-      provider: 'gemini',
-      model: 'gemini-2.5-flash',
-      policy: 'local_only',
-      encryptedApiKey: encryptSecret('project-key', encryptionKey),
-    };
-    const service = setup(
-      row,
-      '',
-      new Map([['writer', encryptSecret('account-key', encryptionKey)]]),
+    // Another provider needs its own key; the Gemini one is neither used nor lost.
+    expect(await service.putSettings('project', { provider: 'anthropic' }, 'writer')).toMatchObject(
+      {
+        provider: 'anthropic',
+        model: 'claude-opus-5-6',
+        hasApiKey: false,
+      },
     );
-    await service.putSettings('project', { model: 'gemini-3.8-flash' }, 'writer');
-    expect(await service.getSettings('project', 'writer')).toMatchObject({
-      hasAccountApiKey: true,
-      hasCustomApiKey: true,
+    await expect(service.resolveProvider('project', 'writer')).rejects.toThrow('not configured');
+    await service.putSettings('project', { apiKey: 'other', apiKeyScope: 'account' }, 'writer');
+    expect(await service.resolveProvider('project', 'writer')).toMatchObject({
+      provider: 'anthropic',
+      external: true,
     });
-    await expect(service.resolveProvider('project', 'writer')).rejects.toThrow('local AI only');
     await service.putSettings('project', { apiKey: null, apiKeyScope: 'account' }, 'writer');
-    expect(await service.getSettings('project', 'writer')).toMatchObject({
-      keySource: 'project',
-      hasCustomApiKey: true,
-      hasAccountApiKey: false,
-    });
+    expect([...keys.keys()]).toEqual(['writer:gemini']);
     await expect(
       service.putSettings('project', { apiKey: 'key', apiKeyScope: 'account' }),
     ).rejects.toThrow('authenticated account');
   });
 
-  it('validates settings before persistence', async () => {
-    await expect(setup().putSettings('project', { provider: 'openai' })).rejects.toThrow(
-      'Invalid Gemini settings',
-    );
+  it('asks for a model when the provider has no default', async () => {
+    const service = setup(undefined, '', stored([['writer:openai', 'key']]));
+    await service.putSettings('project', { provider: 'openai' }, 'writer');
+    await expect(service.resolveProvider('project', 'writer')).rejects.toThrow('Choose a model');
   });
-  it('saves and encrypts a project Gemini key, verifies AI completes with that key, and clears key when null', async () => {
-    const service = setup(undefined, '');
-    // Initially no server key and no project key
-    expect(await service.getSettings('project')).toMatchObject({
-      hasApiKey: false,
-      hasCustomApiKey: false,
-    });
-    await expect(service['resolveProvider']('project')).rejects.toThrow('Set GEMINI_API_KEY');
 
-    // Save custom key
-    const updated = await service.putSettings('project', {
-      apiKey: 'custom-user-gemini-key',
-      model: 'gemini-2.5-flash',
-    });
-    expect(updated).toMatchObject({
-      hasApiKey: true,
-      hasCustomApiKey: true,
-      model: 'gemini-2.5-flash',
-    });
-    // Plaintext key is never returned
-    expect(updated).not.toHaveProperty('apiKey');
-    expect(updated).not.toHaveProperty('encryptedApiKey');
-
-    // Resolve provider succeeds and adapter uses decrypted custom key
-    const resolved = await service['resolveProvider']('project');
-    expect(resolved.model).toBe('gemini-2.5-flash');
-    expect(resolved.provider).toBe('gemini');
-
-    // Mock Gemini API endpoint to verify AI works with configured key
-    const fetchMock = vi.fn().mockResolvedValue(
-      Response.json({
-        candidates: [
-          { content: { parts: [{ text: 'Here is AI generated text' }] }, finishReason: 'STOP' },
-        ],
-      }),
+  it('lets only the owner set a server, and never sends it an account key', async () => {
+    const keys = stored([['writer:openai-compatible', 'account-key']]);
+    const service = setup(undefined, '', keys);
+    const server = {
+      provider: 'openai-compatible' as const,
+      baseUrl: 'https://ai.example.test/v1',
+      model: 'local-model',
+    };
+    await expect(service.putSettings('project', server, 'writer', 'editor')).rejects.toThrow(
+      'Only the project owner',
     );
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await resolved.adapter.complete([{ role: 'user', content: 'Draft a summary' }], {
-      model: 'gemini-2.5-flash',
+    await service.putSettings('project', { ...server, apiKey: 'server-key' }, 'writer', 'owner');
+    expect(decryptSecret(keys.get('project:openai-compatible')!, encryptionKey)).toBe('server-key');
+    expect(await service.getSettings('project', 'writer')).toMatchObject({
+      hasAccountApiKey: false,
+      keySource: 'project',
     });
-    expect(result).toBe('Here is AI generated text');
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          'x-goog-api-key': 'custom-user-gemini-key',
-        }),
-      }),
+    // An editor may still change the model, but not where the key goes.
+    await service.putSettings('project', { model: 'second-model' }, 'writer', 'editor');
+    await expect(
+      service.putSettings('project', { apiKey: 'mine' }, 'writer', 'editor'),
+    ).rejects.toThrow('Only the project owner');
+    await service.putSettings(
+      'project',
+      { baseUrl: 'https://elsewhere.example.test/v1' },
+      'writer',
+      'owner',
     );
-    vi.unstubAllGlobals();
+    expect(keys.has('project:openai-compatible')).toBe(false);
+  });
 
-    // Clear the custom key
-    const cleared = await service.putSettings('project', { apiKey: null });
-    expect(cleared).toMatchObject({
-      hasApiKey: false,
-      hasCustomApiKey: false,
-    });
-    await expect(service['resolveProvider']('project')).rejects.toThrow('Set GEMINI_API_KEY');
+  it('keeps local-only projects away from external providers', async () => {
+    const service = setup(
+      { provider: 'gemini', model: 'gemini-2.5-flash', policy: 'local_only' },
+      'server-key',
+    );
+    await expect(service.resolveProvider('project', 'writer')).rejects.toThrow('local AI only');
+  });
+
+  it('validates settings before persistence', async () => {
+    await expect(setup().putSettings('project', { provider: 'mystery' })).rejects.toThrow(
+      'Invalid AI settings',
+    );
+    await expect(setup().putSettings('project', { model: 'llama3.2' })).rejects.toThrow(
+      'Use a Gemini model ID',
+    );
   });
 });

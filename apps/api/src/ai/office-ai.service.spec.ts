@@ -4,6 +4,7 @@ import type { DatabaseService } from '../database/database.service';
 import type { DocumentsService } from '../documents/documents.service';
 import type { OfficeService } from '../office/office.service';
 import type { AiService } from './ai.service';
+import { ProviderError } from '@delayance/ai-core';
 import { OfficeAiService } from './office-ai.service';
 
 const hash = 'a'.repeat(64);
@@ -232,6 +233,12 @@ describe('Wordcraft AI', () => {
     const fixture = setup();
     fixture.completeStructured.mockResolvedValue({ answer: 12, text: {} });
     await expect(fixture.run('write')).rejects.toThrow('invalid text proposal');
+    expect(fixture.completeStructured).toHaveBeenCalledTimes(2);
+    fixture.completeStructured
+      .mockRejectedValueOnce(new ProviderError('invalid_reply', 'not JSON'))
+      .mockResolvedValueOnce({ text: 'Repaired' });
+    expect((await fixture.run('write')).proposal).toMatchObject({ ops: [{ text: 'Repaired' }] });
+    fixture.insert.mockClear();
     fixture.completeStructured.mockRejectedValue(
       new Error('Gemini request failed (404). Choose another model.'),
     );

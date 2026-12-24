@@ -76,7 +76,7 @@ export class AiController {
       return { ok: true, model };
     } catch (error) {
       throw new BadRequestException(
-        error instanceof Error ? error.message : 'Gemini connection failed',
+        error instanceof Error ? error.message : 'AI connection failed',
       );
     }
   }
@@ -142,7 +142,13 @@ export class AiController {
     @Body(new ZodValidationPipe(aiSettingsSchema)) body: z.infer<typeof aiSettingsSchema>,
     @Req() req: { user: ProjectRequestUser },
   ) {
-    return this.ai.putSettings(projectId, body, req.user.userId);
+    return this.ai.putSettings(projectId, body, req.user.userId, req.user.projectRole);
+  }
+
+  @Get('projects/:projectId/ai-settings/models')
+  @RequireProjectRoles('editor')
+  listModels(@Param('projectId') projectId: string, @Req() req: { user: ProjectRequestUser }) {
+    return this.ai.listModels(projectId, req.user.userId);
   }
 
   @Get('projects/:projectId/documents/:documentId/ai/chats')
