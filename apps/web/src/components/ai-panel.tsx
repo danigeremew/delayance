@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { apiFetch, apiFetchStream } from '@/lib/api';
-import type { EditorAdapter } from '@/editor/adapter';
+import type { EditorAction, EditorAdapter } from '@/editor/adapter';
 
 type Mode = 'auto' | 'ask' | 'edit' | 'write' | 'review';
 
@@ -74,6 +74,20 @@ function officeRevision(value: unknown): OfficeRevision | null {
       }
     : null;
 }
+
+type ActionItem = EditorAction & { label: string };
+
+/** The commands of an office proposal; the API validated them when it stored them. */
+function officeActions(value: unknown): ActionItem[] | null {
+  const row = value as { type?: unknown; items?: unknown } | null | undefined;
+  return row?.type === 'office-actions' && Array.isArray(row.items)
+    ? (row.items as ActionItem[])
+    : null;
+}
+
+/** Whether the editor can preview and apply this proposal. */
+const canApply = (proposal: Proposal) =>
+  Boolean(officeRevision(proposal.ops[0]) ?? officeActions(proposal.ops[0]));
 
 interface Chat {
   id: string;
@@ -340,6 +354,8 @@ export function AiPanel({
     [],
   );
   const [inlineId, setInlineId] = useState<string | null>(null);
+  /** Changes in the current preview that made no difference, by proposal. */
+  const [idleActions, setIdleActions] = useState<Record<string, string[]>>({});
   const appliedIds = useRef(new Set<string>());
   const stagedProposals = useRef(new Map<string, Proposal>());
   const accepting = useRef(false);
@@ -590,6 +606,43 @@ export function AiPanel({
     });
   };
 
+  const dropProposal = (id: string) =>
+    apiFetch(`/projects/${projectId}/ai/proposals/${id}/reject`, { method: 'POST', body: '{}' });
+
+  /** Shows the changes in the document. Returns why the editor refused them, if it did. */
+  const stageActions = async (
+    proposal: Proposal,
+    items: ActionItem[],
+    handle: string,
+  ): Promise<string[]> => {
+    if (!editor) throw new Error('Wait for the document editor to load.');
+    const { changed, errors } = await editor.previewActions({
+      id: proposal.id,
+      handle,
+      actions: items.map(({ command, params, where, at }) => ({
+        command,
+        params,
+        where,
+        ...(at ? { at } : {}),
+      })),
+    });
+    if (errors.length) return errors;
+    if (!changed.includes(true)) {
+      await dropProposal(proposal.id);
+      await loadProposals(proposal.chatId ?? activeChatId);
+      throw new Error(
+        'Nothing changed: the document already looks that way, or the change does not apply there.',
+      );
+    }
+    setIdleActions((current) => ({
+      ...current,
+      [proposal.id]: items.filter((_, index) => !changed[index]).map((item) => item.label),
+    }));
+    stagedProposals.current.set(proposal.id, proposal);
+    setInlineId(proposal.id);
+    return [];
+  };
+
   const run = async () => {
     const prompt = instruction.trim();
     if (!prompt || busy || inlineId) return;
@@ -622,36 +675,60 @@ export function AiPanel({
           'Place the cursor without selecting text for Write, or choose Edit to replace the selection.',
         );
       }
-      const result = await apiFetchStream<{
-        chatId: string;
-        proposal: Proposal;
-        externalProviderWarning: string | null;
-        contextNotice?: string | null;
-      }>(
-        `/projects/${projectId}/documents/${documentId}/office/ai`,
-        {
-          method: 'POST',
-          signal: ac.signal,
-          body: JSON.stringify({
-            instruction: prompt,
-            mode,
-            chatId,
-            selectedText: selection?.text ?? '',
-            ...(settings?.supportsEffort ? { effort } : {}),
-          }),
-        },
-        (event) =>
-          setLive((current) =>
-            current
-              ? {
-                  prompt,
-                  answer: event.type === 'reset' ? '' : current.answer + (event.text ?? ''),
-                }
-              : current,
-          ),
-      );
-      setWarning(result.contextNotice ?? result.externalProviderWarning);
+      const ask = (correction?: { proposalId: string; errors: string[] }) =>
+        apiFetchStream<{
+          chatId: string;
+          proposal: Proposal;
+          externalProviderWarning: string | null;
+          contextNotice?: string | null;
+        }>(
+          `/projects/${projectId}/documents/${documentId}/office/ai`,
+          {
+            method: 'POST',
+            signal: ac.signal,
+            body: JSON.stringify({
+              instruction: prompt,
+              mode,
+              chatId,
+              selectedText: selection?.text ?? '',
+              ...(settings?.supportsEffort ? { effort } : {}),
+              ...(correction ? { correction } : {}),
+            }),
+          },
+          (event) =>
+            setLive((current) =>
+              current
+                ? {
+                    prompt,
+                    answer: event.type === 'reset' ? '' : current.answer + (event.text ?? ''),
+                  }
+                : current,
+            ),
+        );
+      let result = await ask();
+      const actions = officeActions(result.proposal?.ops[0]);
+      if (actions && selection) {
+        const errors = await stageActions(result.proposal, actions, selection.handle);
+        if (errors.length) {
+          // Wordcraft knows its settings best, so the AI gets its complaint and one more try.
+          setLive({ prompt, answer: '' });
+          result = await ask({
+            proposalId: result.proposal.id,
+            errors: errors.slice(0, 50).map((error) => error.slice(0, 500)),
+          });
+          const corrected = officeActions(result.proposal?.ops[0]);
+          const left = corrected
+            ? await stageActions(result.proposal, corrected, selection.handle)
+            : [];
+          if (left.length) {
+            await dropProposal(result.proposal.id);
+            await loadProposals(result.chatId);
+            throw new Error(`The editor could not make that change. ${left[0]}`);
+          }
+        }
+      }
       answered = true;
+      setWarning(result.contextNotice ?? result.externalProviderWarning);
       setActiveChatId(result.chatId);
       await Promise.all([loadChats(), loadProposals(result.chatId)]);
       setLive(null);
@@ -694,8 +771,7 @@ export function AiPanel({
     setError(null);
     try {
       const proposal = stagedProposals.current.get(id) ?? proposals.find((item) => item.id === id);
-      const revision = officeRevision(proposal?.ops[0]);
-      if (!revision)
+      if (!proposal || !canApply(proposal))
         throw new Error(
           'This proposal cannot modify the office document. Generate a new Edit or Write proposal.',
         );
@@ -779,6 +855,12 @@ export function AiPanel({
     if (!editor || busy || inlineId) return;
     try {
       setError(null);
+      const actions = officeActions(proposal.ops[0]);
+      if (actions) {
+        const errors = await stageActions(proposal, actions, (await editor.getSelection()).handle);
+        if (errors.length) throw new Error(`The editor could not make that change. ${errors[0]}`);
+        return;
+      }
       const revision = officeRevision(proposal.ops[0]);
       if (!revision) return;
       const selection = revision.passage
@@ -1291,7 +1373,9 @@ export function AiPanel({
                   {p.status !== 'pending' || p.ops.length ? (
                     <span className="dl-ai-status-tag" data-status={p.status}>
                       {p.status}
-                      {p.mode !== 'ask' && p.ops.length ? ` · ${p.ops.length} op(s)` : ''}
+                      {p.mode !== 'ask' && p.ops.length
+                        ? ` · ${officeActions(p.ops[0])?.length ?? p.ops.length} op(s)`
+                        : ''}
                     </span>
                   ) : null}
                 </div>
@@ -1302,13 +1386,26 @@ export function AiPanel({
                   <p className="dl-ai-empty-copy">(empty reply)</p>
                 ) : null}
 
-                {officeRevision(p.ops[0]) && p.status === 'pending' ? (
+                {officeActions(p.ops[0]) ? (
+                  <ul className="dl-ai-changes" aria-label="Changes">
+                    {officeActions(p.ops[0])!.map((item, index) => (
+                      <li key={index}>
+                        {item.label}
+                        {idleActions[p.id]?.includes(item.label) ? ' — no difference' : ''}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+
+                {canApply(p) && p.status === 'pending' ? (
                   <p className="dl-ai-bubble-body">
                     {inlineId === p.id
                       ? 'Preview highlighted in the document. Choose ✓ to keep it or ✕ to discard it.'
                       : appliedIds.current.has(p.id)
                         ? 'Text inserted. Retry saving to finish verification.'
-                        : 'Place the cursor (Write) or select the original text (Edit), then preview in the document.'}
+                        : officeActions(p.ops[0])
+                          ? 'Preview in the document to see the result before accepting.'
+                          : 'Place the cursor (Write) or select the original text (Edit), then preview in the document.'}
                   </p>
                 ) : null}
 
@@ -1329,7 +1426,7 @@ export function AiPanel({
                 p.mode !== 'ask' &&
                 p.mode !== 'auto' &&
                 p.mode !== 'review' &&
-                officeRevision(p.ops[0]) ? (
+                canApply(p) ? (
                   <div className="dl-ai-actions">
                     <button
                       type="button"

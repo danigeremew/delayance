@@ -14,6 +14,8 @@ export const analysisNodeSchema = z.object({
   kind: z.enum(['heading', 'paragraph', 'table', 'figure', 'citation', 'reference', 'comment']),
   text: z.string(),
   level: z.number().int().min(1).max(6).optional(),
+  /** Formatting that differs from a plain paragraph, in a few words for the AI. */
+  format: z.string().max(200).optional(),
   location: documentLocationSchema,
 });
 
@@ -41,6 +43,18 @@ export const documentAnalysisSchema = z.object({
   tableCount: z.number().int().nonnegative(),
   figureCount: z.number().int().nonnegative(),
   commentCount: z.number().int().nonnegative(),
+  /** Pictures, shapes and charts in reading order; `after` counts the nodes before them. */
+  objects: z
+    .array(
+      z.object({
+        after: z.number().int().nonnegative(),
+        kind: z.enum(['picture', 'shape', 'chart']),
+        name: z.string().max(200).optional(),
+      }),
+    )
+    .optional(),
+  /** Names of the paragraph and table styles the file defines. */
+  styles: z.array(z.string().max(200)).optional(),
 });
 
 export type DocumentAnalysis = z.infer<typeof documentAnalysisSchema>;

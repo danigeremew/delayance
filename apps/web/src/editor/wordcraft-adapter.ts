@@ -1,4 +1,5 @@
 import {
+  wordcraftActionsResultSchema,
   wordcraftReplySchema,
   wordcraftPreviewDecisionSchema,
   wordcraftSelectionSchema,
@@ -8,6 +9,7 @@ import {
 } from '@delayance/validation';
 import type {
   DocumentLocation,
+  EditorAction,
   EditorCommand,
   EditorSelection,
   EditorAdapter,
@@ -115,6 +117,18 @@ export class WordcraftEditorAdapter implements EditorAdapter {
       if (cause instanceof Error && cause.message === 'Unsupported editor request') {
         throw new Error(
           'Rebuild Wordcraft with pnpm wordcraft:build, then reopen this document to preview AI text.',
+        );
+      }
+      throw cause;
+    }
+  }
+  async previewActions(proposal: { id: string; handle: string; actions: EditorAction[] }) {
+    try {
+      return wordcraftActionsResultSchema.parse(await this.request('preview-actions', proposal));
+    } catch (cause) {
+      if (cause instanceof Error && cause.message === 'Unsupported editor request') {
+        throw new Error(
+          'Rebuild Wordcraft with pnpm wordcraft:build, then reopen this document to preview AI changes.',
         );
       }
       throw cause;

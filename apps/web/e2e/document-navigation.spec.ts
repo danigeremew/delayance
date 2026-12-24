@@ -45,7 +45,7 @@ test('switches documents without remounting the workspace, saves pending text, a
     await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled({
       timeout: 90000,
     });
-    const header = await page.locator('.dl-app-topbar').elementHandle();
+    const header = await page.locator('.dl-tabrow-bar').elementHandle();
     const tools = await page
       .getByRole('complementary', { name: 'Document tools', exact: true })
       .elementHandle();

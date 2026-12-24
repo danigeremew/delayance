@@ -47,13 +47,15 @@ describe('buildOfficeMessages', () => {
         { kind: 'paragraph', text: 'Body' },
       ],
     });
-    expect(JSON.parse(messages[1]!.content).document).toBe('[1] Title\n[table] a | b\n[3] Body');
+    expect(JSON.parse(messages[1]!.content).document).toBe(
+      '[1 heading 1] Title\n[table 1] a | b\n[3] Body',
+    );
     const request = JSON.parse(messages.at(-1)!.content);
     expect(request.actions.map((action: string) => action.split(':')[0])).toEqual([
       'answer',
       'edit',
     ]);
-    expect(request.actions[1]).toContain('set target');
+    expect(request.actions[1]).toContain('Set target');
   });
 
   it('shortens old turns to a list and always keeps the latest', () => {
@@ -84,7 +86,12 @@ describe('buildOfficeMessages', () => {
     const { document } = JSON.parse(messages[1]!.content);
     expect(partial).toBe(true);
     expect(document.length).toBeLessThan(OFFICE_BUDGETS.document + 1_000);
-    for (const part of ['## [361] Section 180', 'The chosen sentence', 'quarterly revenue', '[…]'])
+    for (const part of [
+      '## [361 heading 2] Section 180',
+      'The chosen sentence',
+      'quarterly revenue',
+      '[…]',
+    ])
       expect(document).toContain(part);
     expect(document).toContain('marker199end');
   });

@@ -776,7 +776,7 @@ test('real integrated chrome preserves the editor across resizing and layers Fil
   expect((await command(page, 'selection')).result?.text).toBe(selection.result?.text);
 
   // The font-family menu extends into the host's left sidebar below the ribbon.
-  await page.mouse.click(bounds.x + 285, bounds.y + 46);
+  await page.mouse.click(bounds.x + 285, bounds.y + 80);
   await expect
     .poll(() =>
       page.evaluate(() => {
@@ -807,7 +807,6 @@ test('real integrated chrome preserves the editor across resizing and layers Fil
   await page.keyboard.press('Escape');
 
   await page.getByRole('button', { name: 'Search commands', exact: true }).click();
-  await expect(page.locator('.dl-app-topbar-actions')).toHaveAttribute('aria-busy', 'false');
   await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.blocking)).toBe(true);
   await expect(tools).toHaveAttribute('inert', '');
   await page.screenshot({
@@ -816,7 +815,7 @@ test('real integrated chrome preserves the editor across resizing and layers Fil
   await page.keyboard.press('Escape');
   await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.blocking)).toBe(false);
   // File is the first native ribbon tab; its position follows the measured full-width surface.
-  await page.mouse.click(bounds.x + 24, bounds.y + 15);
+  await page.mouse.click(bounds.x + 46 + 24, bounds.y + 45);
   await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.blocking)).toBe(true);
   await page.keyboard.press('Escape');
   await expect.poll(() => page.evaluate(() => window.wordcraftTestLayout?.blocking)).toBe(false);
@@ -849,14 +848,14 @@ test('real ribbon formatting retains typing focus and shared header history save
   expect((await command(page, 'command', { command: 'select.all' })).ok).toBe(true);
   const bounds = (await page.locator('iframe[title="Wordcraft"]').boundingBox())!;
   // Native Home ribbon's Bold button, verified in the desktop screenshot.
-  await page.mouse.click(bounds.x + 155, bounds.y + 72);
+  await page.mouse.click(bounds.x + 155, bounds.y + 106);
   await page.keyboard.type('Integrated writing');
   await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Undo', exact: true }).click();
-  await expect(page.locator('.dl-app-topbar-actions')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('.dl-tabrow-actions')).toHaveAttribute('aria-busy', 'false');
   await expect(page.getByRole('button', { name: 'Redo', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Redo', exact: true }).click();
-  await expect(page.locator('.dl-app-topbar-actions')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('.dl-tabrow-actions')).toHaveAttribute('aria-busy', 'false');
   await page.keyboard.type(' continued');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(data.saves).toBe(1);

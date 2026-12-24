@@ -9,7 +9,7 @@ Explicitly deferred from Delayance v1. Do not treat these as incomplete bugs of 
 
 ## AI modes
 
-- Full Agent mode (multi-step tool use / autonomous ops)
+- Full Agent mode (multi-step tool use / autonomous ops); single-reply document operations exist
 - Research mode with live web search and conflict detection UI
 - Interview and Transform modes
 

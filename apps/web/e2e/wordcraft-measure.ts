@@ -35,8 +35,8 @@ export async function instrument(context: BrowserContext) {
     const enabledNow: Record<string, boolean> = {};
     new MutationObserver(() => {
       for (const [name, selector] of [
-        ['editor-ready', '.dl-app-topbar-actions button'],
-        ['edit-accepted', '.dl-app-topbar-actions button[aria-label="Undo"]'],
+        ['editor-ready', '.dl-tabrow-actions button'],
+        ['edit-accepted', '.dl-tabrow-actions button[aria-label="Undo"]'],
       ] as const) {
         const button = [...document.querySelectorAll<HTMLButtonElement>(selector)].find(
           (item) => name !== 'editor-ready' || item.textContent === 'Save',

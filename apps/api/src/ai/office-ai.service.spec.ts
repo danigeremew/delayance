@@ -12,7 +12,7 @@ const hash = 'a'.repeat(64);
 const extract = vi.hoisted(() => vi.fn());
 vi.mock('@delayance/docx-engine', () => ({ extractDocumentAnalysis: extract }));
 
-function setup() {
+function setup(siblings: unknown[] = []) {
   const document = { title: 'Office document', fileHash: hash, currentVersion: 3 };
   const get = vi.fn().mockImplementation(async () => ({ ...document }));
   const completeStructured = vi
@@ -28,9 +28,15 @@ function setup() {
   const db = {
     insert,
     update,
-    select: vi
-      .fn()
-      .mockReturnValue({ from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([]) }) }),
+    select: vi.fn().mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockImplementation(() =>
+          Object.assign(Promise.resolve([]), {
+            orderBy: () => ({ limit: async () => siblings }),
+          }),
+        ),
+      }),
+    }),
   };
   const revision = {
     type: 'office-text',
@@ -319,7 +325,7 @@ describe('Wordcraft AI', () => {
     await fixture.run('auto', 'owner', 'Selected words');
     const request = JSON.parse(fixture.completeStructured.mock.calls[0]?.[0].at(-1).content);
     const offered = (request.actions as string[]).map((action) => action.split(':')[0]);
-    expect(offered).toEqual(['answer', 'review', 'edit', 'clarify']);
+    expect(offered).toEqual(['answer', 'review', 'operate', 'edit', 'clarify']);
   });
 
   it('requires the same user and a writable WOPI session before accepting', async () => {
@@ -417,5 +423,127 @@ describe('Wordcraft AI', () => {
     expect(fixture.ai.recordRequest).toHaveBeenCalledWith(
       expect.objectContaining({ errorKind: 'cancelled' }),
     );
+  });
+
+  const paper = {
+    fileHash: hash,
+    plainText: 'Title\nBody\nBody',
+    tableCount: 1,
+    nodes: [
+      { kind: 'heading', level: 1, text: 'Title' },
+      { kind: 'paragraph', text: 'Body' },
+      { kind: 'table', text: 'a | b' },
+      { kind: 'paragraph', text: 'Body', format: 'center' },
+    ],
+  };
+  const operate = (...operations: unknown[]) => ({ action: 'operate', answer: 'Done', operations });
+  const justify = { command: 'para.align', params: { value: 'justify' }, where: 'document' };
+
+  it('turns operations into named places the editor can find', async () => {
+    const fixture = setup();
+    extract.mockResolvedValue(paper);
+    fixture.completeStructured.mockResolvedValue(
+      operate(
+        justify,
+        { command: 'format.bold', params: '{"value":true}', where: { from: 4, words: null } },
+        { command: 'table.insertRowBelow', where: { table: 1, row: 1, column: null }, at: null },
+      ),
+    );
+    const { proposal } = await fixture.run('auto');
+    expect(proposal).toMatchObject({
+      mode: 'edit',
+      ops: [
+        {
+          type: 'office-actions',
+          version: 3,
+          items: [
+            { where: { kind: 'document' }, label: 'Alignment: justify (whole document)' },
+            {
+              params: { value: true },
+              where: { kind: 'paragraphs', from: { text: 'Body', occurrence: 2 } },
+              label: 'Bold (paragraph 4)',
+            },
+            { where: { kind: 'table', index: 1, of: 1, row: 1 } },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ['unknown commands', { ...justify, command: 'file.save' }],
+    [
+      'file settings',
+      { command: 'references.sources', params: { import: '/etc/x' }, where: 'document' },
+    ],
+    [
+      'unsafe links',
+      { command: 'insert.link', params: { url: 'javascript:1' }, where: 'selection' },
+    ],
+    ['missing paragraphs', { ...justify, where: { from: 9 } }],
+    ['tables as paragraphs', { ...justify, where: { from: 3 } }],
+    ['missing tables', { command: 'table.deleteTable', where: { table: 2 } }],
+  ])('refuses %s after one repair', async (_, operation) => {
+    const fixture = setup();
+    extract.mockResolvedValue(paper);
+    fixture.completeStructured.mockResolvedValue(operate(operation));
+    await expect(fixture.run('auto')).rejects.toThrow('could not turn that into');
+    expect(fixture.completeStructured).toHaveBeenCalledTimes(2);
+    expect(fixture.completeStructured.mock.calls[1]?.[0].at(-1).content).toContain('Operation 1');
+    expect(fixture.insert).not.toHaveBeenCalled();
+  });
+
+  it('offers operations only to people who may edit, and not in Ask', async () => {
+    const system = async (mode: 'auto' | 'ask', role: ProjectRole) => {
+      const fixture = setup();
+      fixture.completeStructured.mockResolvedValue({ action: 'answer', answer: 'x' });
+      await fixture.run(mode, role);
+      return fixture.completeStructured.mock.calls[0]?.[0][0].content as string;
+    };
+    expect(await system('auto', 'owner')).toContain('para.align');
+    expect(await system('auto', 'viewer')).not.toContain('para.align');
+    expect(await system('ask', 'owner')).not.toContain('para.align');
+  });
+
+  it('replaces operations the editor refused with corrected ones', async () => {
+    const fixture = setup();
+    extract.mockResolvedValue(paper);
+    const label = 'Alignment: justfy (whole document)';
+    fixture.ai.getProposal.mockResolvedValue({
+      id: 'refused',
+      documentId: 'document',
+      status: 'pending',
+      ops: [
+        {
+          type: 'office-actions',
+          items: [{ ...justify, where: { kind: 'document' }, label }],
+          fileHash: hash,
+          version: 3,
+        },
+      ],
+    });
+    const returning = vi.fn().mockResolvedValue([{ id: 'refused' }]);
+    fixture.update.mockReturnValue({ set: () => ({ where: () => ({ returning }) }) });
+    fixture.completeStructured.mockResolvedValue(operate(justify));
+    await fixture.service.run('project', 'document', 'user', 'owner', {
+      ...request,
+      mode: 'auto',
+      correction: { proposalId: 'refused', errors: ['unknown alignment `justfy`'] },
+    });
+    expect(fixture.insert).not.toHaveBeenCalled();
+    expect(returning).toHaveBeenCalled();
+    const last = fixture.completeStructured.mock.calls[0]?.[0].at(-1).content;
+    expect(last).toContain('unknown alignment');
+    expect(last).toContain(label);
+  });
+
+  it('shows the project’s other documents without letting them be changed', async () => {
+    const fixture = setup([
+      { title: 'Budget 2026', analysis: { nodes: [{ kind: 'paragraph', text: 'Total: 900' }] } },
+      { title: 'Not read yet', analysis: null },
+    ]);
+    await fixture.run('write');
+    const context = JSON.parse(fixture.completeStructured.mock.calls[0]?.[0][1].content);
+    expect(context.otherDocuments).toEqual(['Budget 2026:\nTotal: 900']);
   });
 });

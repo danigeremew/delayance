@@ -5,21 +5,29 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   buildOfficeMessages,
+  describeOperation,
+  operationProblem,
   ProviderError,
   type LlmMessage,
   type OfficeAction,
+  type OfficeOperation,
   type OfficeTurn,
 } from '@delayance/ai-core';
 import type { DocumentAnalysis } from '@delayance/document-model';
 import { extractDocumentAnalysis } from '@delayance/docx-engine';
-import { officeAiRequestSchema, officeTextRevisionSchema } from '@delayance/validation';
+import {
+  officeActionsRevisionSchema,
+  officeAiRequestSchema,
+  officeTextRevisionSchema,
+  type OfficeActionsRevision,
+} from '@delayance/validation';
 import type { ProjectRole } from '@delayance/shared-types';
 import { DatabaseService } from '../database/database.service';
-import { aiProposals, projectMemoryItems, projectSources } from '../database/schema';
+import { aiProposals, documents, projectMemoryItems, projectSources } from '../database/schema';
 import { DocumentsService } from '../documents/documents.service';
 import { OfficeService } from '../office/office.service';
 import { canEditContent, roleAtLeast } from '../rbac/roles';
@@ -27,8 +35,50 @@ import { AiRequestLimiter } from './ai-request-limiter';
 import { AiService } from './ai.service';
 import { answerStream } from './answer-stream';
 
+const count = z.number().int().positive();
+
+/** Some providers can only return settings as a JSON string. */
+const paramsSchema = z.preprocess((value) => {
+  if (typeof value !== 'string') return value ?? {};
+  try {
+    return value.trim() ? JSON.parse(value) : {};
+  } catch {
+    return value;
+  }
+}, z.record(z.unknown()));
+
+const operationSchema = z.object({
+  command: z.string().max(100),
+  params: paramsSchema,
+  where: z.preprocess(
+    // Unused parts of a place may come back as null.
+    (value) =>
+      value && typeof value === 'object'
+        ? Object.fromEntries(Object.entries(value).filter(([, part]) => part !== null))
+        : value,
+    z.union([
+      z.enum(['document', 'selection']),
+      z
+        .object({ from: count, to: count.optional(), words: z.string().max(5000).optional() })
+        .strict()
+        .transform(({ from, to, words }) => ({
+          from,
+          to: to ?? from,
+          ...(words ? { words } : {}),
+        })),
+      z.object({ table: count, row: count.optional(), column: count.optional() }).strict(),
+      z.object({ object: count }).strict(),
+    ]),
+  ),
+  at: z
+    .enum(['before', 'after'])
+    .nullish()
+    .transform((at) => at ?? undefined),
+});
+
 const replySchema = z.object({
-  action: z.enum(['answer', 'edit', 'write', 'review', 'clarify']).optional(),
+  action: z.enum(['answer', 'operate', 'edit', 'write', 'review', 'clarify']).optional(),
+  operations: z.array(operationSchema).max(50).nullish(),
   target: z
     .object({ from: z.number().int().positive(), to: z.number().int().positive() })
     .nullish(),
@@ -37,6 +87,41 @@ const replySchema = z.object({
   citedSourceIds: z.array(z.string().uuid()).max(100).default([]),
 });
 
+function operationsJsonSchema() {
+  const optional = (type: string) => ({ anyOf: [{ type }, { type: 'null' }] });
+  const place = (properties: Record<string, unknown>) => ({
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  });
+  return {
+    type: 'array',
+    items: place({
+      command: { type: 'string' },
+      // Every command has its own settings, which a schema this size cannot hold.
+      params: { type: 'string', description: 'The settings as a JSON object' },
+      where: {
+        anyOf: [
+          { type: 'string', enum: ['document', 'selection'] },
+          place({
+            from: { type: 'integer' },
+            to: { type: 'integer' },
+            words: optional('string'),
+          }),
+          place({
+            table: { type: 'integer' },
+            row: optional('integer'),
+            column: optional('integer'),
+          }),
+          place({ object: { type: 'integer' } }),
+        ],
+      },
+      at: { anyOf: [{ type: 'string', enum: ['before', 'after'] }, { type: 'null' }] },
+    }),
+  };
+}
+
 /** The same shape as `replySchema`, for providers that can enforce one. */
 function replyJsonSchema(allowed: OfficeAction[]) {
   const text = { type: 'string' };
@@ -44,8 +129,16 @@ function replyJsonSchema(allowed: OfficeAction[]) {
   return {
     type: 'object',
     additionalProperties: false,
-    required: ['action', 'answer', 'text', 'target', 'citedSourceIds'],
+    required: [
+      'action',
+      'answer',
+      'text',
+      'target',
+      ...(allowed.includes('operate') ? ['operations'] : []),
+      'citedSourceIds',
+    ],
     properties: {
+      ...(allowed.includes('operate') ? { operations: operationsJsonSchema() } : {}),
       action: { type: 'string', enum: allowed },
       answer: text,
       text,
@@ -111,6 +204,70 @@ function passageAt(nodes: DocumentAnalysis['nodes'], target: { from: number; to:
   return { paragraphs: chosen.map((node) => node.text), occurrence };
 }
 
+type EditorPlace = OfficeActionsRevision['items'][number]['where'];
+
+/** Names a place so the editor can find it in its own copy, or says why it cannot be named. */
+function editorPlace(
+  { nodes, tableCount, objects = [] }: DocumentAnalysis,
+  where: OfficeOperation['where'],
+): EditorPlace | string {
+  if (where === 'document' || where === 'selection') return { kind: where };
+  if ('table' in where)
+    return where.table > tableCount
+      ? `there is no table ${where.table}`
+      : {
+          kind: 'table',
+          index: where.table,
+          of: tableCount,
+          ...(where.row ? { row: where.row } : {}),
+          ...(where.column ? { column: where.column } : {}),
+        };
+  if ('object' in where)
+    return where.object > objects.length
+      ? `there is no object ${where.object}`
+      : { kind: 'object', index: where.object, of: objects.length };
+  const paragraph = (number: number) => {
+    const node = nodes[number - 1];
+    if (!node || node.kind === 'table') return null;
+    const key = passageKey(node.text);
+    const occurrence =
+      1 +
+      nodes
+        .slice(0, number - 1)
+        .filter((item) => item.kind !== 'table' && passageKey(item.text) === key).length;
+    return { text: node.text, occurrence };
+  };
+  const from = paragraph(where.from);
+  const to = paragraph(where.to);
+  if (!from || !to || where.to < where.from)
+    return `there are no paragraphs ${where.from} to ${where.to}`;
+  return { kind: 'paragraphs', from, to, ...(where.words ? { words: where.words } : {}) };
+}
+
+/** Checks operations against the allowed commands and the document they were written for. */
+function editorActions(analysis: DocumentAnalysis, operations: OfficeOperation[]) {
+  const problems: string[] = [];
+  const items: OfficeActionsRevision['items'] = [];
+  operations.forEach((operation, index) => {
+    const place = editorPlace(analysis, operation.where);
+    const problem = operationProblem(operation) ?? (typeof place === 'string' ? place : null);
+    if (problem || typeof place === 'string') {
+      problems.push(`Operation ${index + 1} (${operation.command}): ${problem}`);
+      return;
+    }
+    const { command, params, at } = operation;
+    items.push({
+      command,
+      params:
+        command === 'text.insert' ? { ...params, text: paragraphs(String(params.text)) } : params,
+      where: place,
+      ...(at ? { at } : {}),
+      label: describeOperation(operation).slice(0, 500),
+    });
+  });
+  return { items, problems };
+}
+
 /** Stored replies of one chat as turns for the model, oldest first. */
 function chatHistory(rows: Awaited<ReturnType<AiService['listProposals']>>): OfficeTurn[] {
   const outcomes = { pending: 'not applied', accepted: 'accepted', rejected: 'discarded' } as const;
@@ -118,6 +275,14 @@ function chatHistory(rows: Awaited<ReturnType<AiService['listProposals']>>): Off
     .filter((row) => row.mode !== 'auto')
     .map((row) => {
       const revision = officeTextRevisionSchema.safeParse(row.ops[0]);
+      const actions = officeActionsRevisionSchema.safeParse(row.ops[0]);
+      if (actions.success)
+        return {
+          instruction: row.promptSummary,
+          answer: row.answer ?? '',
+          operations: actions.data.items.map((item) => item.label),
+          outcome: outcomes[row.status],
+        };
       return {
         instruction: row.promptSummary,
         answer: row.answer ?? '',
@@ -177,8 +342,15 @@ export class OfficeAiService {
         )
       : null;
     if (existing === undefined) throw new BadRequestException('Chat not found for this document');
+    const refused = request.correction
+      ? await this.refusedActions(projectId, documentId, userId, request.correction.proposalId)
+      : null;
     const history = existing
-      ? chatHistory(await this.ai.listProposals(projectId, documentId, userId, existing.id))
+      ? chatHistory(
+          (await this.ai.listProposals(projectId, documentId, userId, existing.id)).filter(
+            (row) => !refused || row.id !== refused.id,
+          ),
+        )
       : [];
     // An explicit mode wins. In Auto the model's reply states the action.
     const mode = request.mode === 'auto' ? (request.preferredMode ?? 'auto') : request.mode;
@@ -190,11 +362,11 @@ export class OfficeAiService {
       ask: ['answer' as const],
       review: ['review' as const],
       write: ['write' as const],
-      edit: ['edit' as const, 'clarify' as const],
+      edit: ['operate' as const, 'edit' as const, 'clarify' as const],
       auto: [
         'answer' as const,
         ...(roleAtLeast(role, 'reviewer') ? ['review' as const] : []),
-        ...(canEditContent(role) ? ['edit' as const] : []),
+        ...(canEditContent(role) ? ['operate' as const, 'edit' as const] : []),
         // Write inserts at a cursor, so a selection rules it out: additions go through Edit.
         ...(canEditContent(role) && !request.selectedText.trim() ? ['write' as const] : []),
         'clarify' as const,
@@ -229,6 +401,12 @@ export class OfficeAiService {
           eq(projectSources.outdated, false),
         ),
       );
+    const siblings = await this.database.db
+      .select({ title: documents.title, analysis: documents.analysisContent })
+      .from(documents)
+      .where(and(eq(documents.projectId, projectId), ne(documents.id, documentId)))
+      .orderBy(desc(documents.updatedAt))
+      .limit(50);
     const prompt = buildOfficeMessages({
       mode,
       allowed,
@@ -241,7 +419,25 @@ export class OfficeAiService {
         (item) => `[${item.id}] ${item.title}: ${item.textContent.slice(0, 1200)}`,
       ),
       history,
+      objects: analysis.objects,
+      styles: analysis.styles,
+      otherDocuments: siblings.flatMap((item) =>
+        item.analysis?.nodes?.length ? [{ title: item.title, blocks: item.analysis.nodes }] : [],
+      ),
     });
+    if (refused)
+      prompt.messages.push({
+        role: 'user',
+        content: JSON.stringify({
+          previousOperations: refused.items.map(({ command, params, label }) => ({
+            command,
+            params,
+            label,
+          })),
+          refusedBecause: request.correction!.errors,
+          task: 'The editor refused those operations, so nothing was changed. Reply again with corrected operations for the same request.',
+        }),
+      });
     const usage = { inputTokens: 0, outputTokens: 0 };
     let reported = false;
     const ask = async (messages: LlmMessage[]) => {
@@ -251,8 +447,9 @@ export class OfficeAiService {
       const forward = onEvent && answerStream((text) => onEvent({ type: 'delta', text }));
       const raw = await adapter.completeStructured(messages, {
         model,
-        schemaHint:
-          '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
+        schemaHint: allowed.includes('operate')
+          ? '{"action":"...","answer":"...","text":"...","target":null,"operations":[{"command":"...","params":{},"where":"document"}],"citedSourceIds":[]}'
+          : '{"action":"...","answer":"...","text":"...","target":{"from":1,"to":1},"citedSourceIds":[]}',
         schema: replyJsonSchema(allowed),
         maxTokens: REPLY_TOKENS[mode],
         effort: request.effort,
@@ -295,18 +492,24 @@ export class OfficeAiService {
         durationMs: Date.now() - started,
         errorKind,
       });
+    const problemsOf = (value: z.infer<typeof replySchema> | null) => {
+      if (!value) return ['Reply with JSON only, in the requested shape.'];
+      if (value.action !== 'operate' || !allowed.includes('operate')) return [];
+      if (!value.operations?.length) return ['operations is empty.'];
+      return editorActions(analysis, value.operations).problems;
+    };
     let reply: z.infer<typeof replySchema> | null;
     try {
       reply = await askOrNull(prompt.messages);
+      const problems = problemsOf(reply);
       // Providers follow a schema with different strictness, so one repair is allowed.
-      if (!reply) {
+      if (problems.length) {
         onEvent?.({ type: 'reset' });
         reply = await askOrNull([
           ...prompt.messages,
           {
             role: 'user',
-            content:
-              'Your previous reply was not valid. Reply again with JSON only, in the requested shape.',
+            content: `Your previous reply was not valid. ${problems.slice(0, 10).join(' ').slice(0, 3000)} Reply again.`,
           },
         ]);
       }
@@ -333,7 +536,13 @@ export class OfficeAiService {
       );
     if (!allowed.includes(action))
       throw new ForbiddenException('Your role does not allow that change to this document.');
-    const resolved = action === 'answer' || action === 'clarify' ? 'ask' : action;
+    const remaining = action === 'operate' ? problemsOf(reply) : [];
+    if (remaining.length)
+      throw new BadRequestException(
+        'The AI could not turn that into document changes. Try saying it another way.',
+      );
+    const resolved =
+      action === 'answer' || action === 'clarify' ? 'ask' : action === 'operate' ? 'edit' : action;
     const editing = action === 'write' || action === 'edit';
     if (editing && !reply.text.trim())
       throw new BadRequestException('The AI returned no proposed text. Retry the request.');
@@ -346,35 +555,53 @@ export class OfficeAiService {
       throw new BadRequestException(
         'The AI could not pin down the passage to change. Select it in the document and retry.',
       );
-    const revision = editing
-      ? officeTextRevisionSchema.parse({
-          type: 'office-text',
-          action: action === 'edit' ? 'replace' : 'insert',
-          originalText,
-          ...(passage ? { passage } : {}),
-          text: paragraphs(reply.text),
-          fileHash: analysis.fileHash,
-          version: snapshot.version,
-        })
-      : null;
+    const base = { fileHash: analysis.fileHash, version: snapshot.version };
+    const revision =
+      action === 'operate'
+        ? officeActionsRevisionSchema.parse({
+            type: 'office-actions',
+            items: editorActions(analysis, reply.operations ?? []).items,
+            ...base,
+          })
+        : editing
+          ? officeTextRevisionSchema.parse({
+              type: 'office-text',
+              action: action === 'edit' ? 'replace' : 'insert',
+              originalText,
+              ...(passage ? { passage } : {}),
+              text: paragraphs(reply.text),
+              ...base,
+            })
+          : null;
     const allowedSources = new Set(sources.map((item) => item.id));
-    const [proposal] = await this.database.db
-      .insert(aiProposals)
-      .values({
-        projectId,
-        documentId,
-        chatId: chat.id,
-        mode: resolved,
-        model,
-        provider,
-        promptSummary: request.instruction,
-        answer: reply.answer,
-        ops: revision ? [revision] : [],
-        findings: [],
-        citedSourceIds: reply.citedSourceIds.filter((id) => allowedSources.has(id)),
-        createdBy: userId,
-      })
-      .returning();
+    const values = {
+      mode: resolved,
+      model,
+      provider,
+      answer: reply.answer,
+      ops: revision ? [revision] : [],
+      citedSourceIds: reply.citedSourceIds.filter((id) => allowedSources.has(id)),
+    };
+    // A correction takes the place of what the editor refused, so the chat shows one turn.
+    const [proposal] = refused
+      ? await this.database.db
+          .update(aiProposals)
+          .set(values)
+          .where(and(eq(aiProposals.id, refused.id), eq(aiProposals.status, 'pending')))
+          .returning()
+      : await this.database.db
+          .insert(aiProposals)
+          .values({
+            ...values,
+            projectId,
+            documentId,
+            chatId: chat.id,
+            promptSummary: request.instruction,
+            findings: [],
+            createdBy: userId,
+          })
+          .returning();
+    if (!proposal) throw new ConflictException('That proposal is no longer open. Ask again.');
     return {
       proposal,
       chatId: chat.id,
@@ -389,6 +616,20 @@ export class OfficeAiService {
     };
   }
 
+  /** The user's own pending operations, which the editor could not run. */
+  private async refusedActions(
+    projectId: string,
+    documentId: string,
+    userId: string,
+    proposalId: string,
+  ) {
+    const proposal = await this.ai.getProposal(projectId, proposalId, userId);
+    const actions = officeActionsRevisionSchema.safeParse(proposal.ops[0]);
+    if (proposal.documentId !== documentId || proposal.status !== 'pending' || !actions.success)
+      throw new BadRequestException('That proposal cannot be corrected');
+    return { id: proposal.id, items: actions.data.items };
+  }
+
   async authorize(
     projectId: string,
     proposalId: string,
@@ -401,8 +642,10 @@ export class OfficeAiService {
     const proposal = await this.ai.getProposal(projectId, proposalId, userId);
     if (proposal.status !== 'pending' || proposal.ops.length !== 1)
       throw new BadRequestException('Proposal cannot be applied');
-    const parsed = officeTextRevisionSchema.safeParse(proposal.ops[0]);
-    if (!parsed.success) throw new BadRequestException('This is not an office text proposal');
+    const parsed = z
+      .union([officeTextRevisionSchema, officeActionsRevisionSchema])
+      .safeParse(proposal.ops[0]);
+    if (!parsed.success) throw new BadRequestException('This is not an office proposal');
     const revision = parsed.data;
     const session = await this.office.sessionForToken(proposal.documentId, accessToken);
     if (
@@ -423,9 +666,11 @@ export class OfficeAiService {
       throw new ConflictException('The editor has not saved the change yet.');
     const { file } = await this.office.download(projectId, proposal.documentId);
     const analysis = await extractDocumentAnalysis(file);
+    // Formatting leaves no new text to look for; the editor confirmed each action changed something.
     if (
       analysis.fileHash !== document.fileHash ||
-      !comparable(analysis.plainText).includes(comparable(revision.text))
+      (revision.type === 'office-text' &&
+        !comparable(analysis.plainText).includes(comparable(revision.text)))
     ) {
       throw new ConflictException('The saved document does not contain the proposed text yet.');
     }

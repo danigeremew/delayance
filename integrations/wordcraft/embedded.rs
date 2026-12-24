@@ -1,4 +1,8 @@
 //! Optional host-owned chrome and sidebar reservations. Standalone layout is unchanged.
+#[path = "actions.rs"]
+pub mod actions;
+
+use self::actions::Action;
 use crate::{WordApp, theme::Tokens};
 use egui::{Color32, Rect, Ui};
 use serde::Deserialize;
@@ -89,6 +93,8 @@ pub fn tab_font(active: bool, size: f32) -> egui::FontId {
 pub struct Preview {
     pub id: String,
     pub text: String,
+    /// Set instead of `text` when the proposal is a list of actions.
+    actions: Vec<Action>,
     pub original: wordcraft_engine::Session,
     pub start: wordcraft_doc::Pos,
     pub end: wordcraft_doc::Pos,
@@ -185,8 +191,14 @@ pub fn apply_text(session: &mut wordcraft_engine::Session, text: &str) -> Result
 }
 
 /// Text as the DOCX reader sees it: no spacing, soft hyphens, object anchors or removed text.
-fn passage_key(text: &str) -> String {
+pub(crate) fn passage_key(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{ad}' | '\u{fffc}')).map(|c| if c == '\u{2011}' { '-' } else { c }).collect()
+}
+
+/// The key of a paragraph as the reader sees it, without text a tracked change removed.
+pub(crate) fn live_key(p: &wordcraft_doc::Paragraph) -> String {
+    let live: String = p.run_ranges().into_iter().filter(|(_, props)| props.del.is_none()).filter_map(|(range, _)| p.text.get(range)).collect();
+    passage_key(&live)
 }
 
 /// Select whole body paragraphs, in order, whose text matches `wanted`. Empty paragraphs are
@@ -204,8 +216,7 @@ pub fn select_passage(app: &mut WordApp, wanted: &[String], occurrence: u64) -> 
         .enumerate()
         .filter_map(|(index, block)| match block.as_para() {
             Some(p) => {
-                let live: String = p.run_ranges().into_iter().filter(|(_, props)| props.del.is_none()).filter_map(|(range, _)| p.text.get(range)).collect();
-                let key = passage_key(&live);
+                let key = live_key(p);
                 (!key.is_empty()).then_some((index, Some(key)))
             }
             None => Some((index, None)),
@@ -239,7 +250,7 @@ pub fn select_passage(app: &mut WordApp, wanted: &[String], occurrence: u64) -> 
     Ok(())
 }
 
-pub fn stage_preview(app: &mut WordApp, id: String, text: String) -> Result<(), String> {
+fn provisional(app: &WordApp) -> Result<wordcraft_engine::Session, String> {
     if app.embedded.as_ref().is_none_or(|e| e.preview.is_some()) {
         return Err("Resolve the current preview first".into());
     }
@@ -249,6 +260,44 @@ pub fn stage_preview(app: &mut WordApp, id: String, text: String) -> Result<(), 
     provisional.prefs = app.session.prefs.clone();
     provisional.pending = app.session.pending.clone();
     provisional.author = app.session.author.clone();
+    Ok(provisional)
+}
+
+/// Shows the result of `actions` on a copy. Returns which of them changed anything.
+pub fn stage_actions(app: &mut WordApp, id: String, actions: Vec<Action>) -> Result<Vec<bool>, Vec<String>> {
+    let mut copy = provisional(app).map_err(|e| vec![e])?;
+    let changed = actions::run(&mut copy, &actions)?;
+    if !changed.contains(&true) {
+        return Ok(changed);
+    }
+    let (start, end) = actions::changed_range(&app.session.doc, &copy);
+    copy.sel = wordcraft_engine::Selection { anchor: start.clone(), focus: start.clone() };
+    copy.run("review.restrict", &json!({"mode": "readOnly"})).map_err(|e| vec![e.to_string()])?;
+    copy.dirty = false;
+    let original = std::mem::replace(&mut app.session, copy);
+    let Some(embedded) = app.embedded.as_mut() else { return Err(vec!["Embedded editor required".into()]) };
+    embedded.passage = None;
+    embedded.preview = Some(Preview { id, text: String::new(), actions, original, start, end, restore: None, decision: None });
+    app.canvas.scroll_to_caret = true;
+    Ok(changed)
+}
+
+fn commit_actions(session: &mut wordcraft_engine::Session, actions: &[Action]) -> Result<Value, String> {
+    let before = session.doc.clone();
+    let mark = session.undo_mark();
+    if let Err(errors) = actions::run(session, actions) {
+        if session.undo_mark() > mark {
+            session.undo();
+        }
+        return Err(errors.join(" "));
+    }
+    let (start, _) = actions::changed_range(&before, session);
+    session.sel = wordcraft_engine::Selection { anchor: start.clone(), focus: start };
+    Ok(json!({}))
+}
+
+pub fn stage_preview(app: &mut WordApp, id: String, text: String) -> Result<(), String> {
+    let mut provisional = provisional(app)?;
     let start = provisional.sel.ordered().0;
     apply_text(&mut provisional, &text)?;
     let end = provisional.sel.focus.clone();
@@ -257,7 +306,7 @@ pub fn stage_preview(app: &mut WordApp, id: String, text: String) -> Result<(), 
     let original = std::mem::replace(&mut app.session, provisional);
     let embedded = app.embedded.as_mut().ok_or("Embedded editor required")?;
     let restore = embedded.passage.take().filter(|(selected, _)| *selected == original.sel).map(|(_, before)| before);
-    embedded.preview = Some(Preview { id, text, original, start, end, restore, decision: None });
+    embedded.preview = Some(Preview { id, text, actions: Vec::new(), original, start, end, restore, decision: None });
     Ok(())
 }
 
@@ -268,7 +317,11 @@ pub fn resolve_preview(app: &mut WordApp, id: &str, accept: bool) -> Result<Valu
         return Err("AI preview changed".into());
     }
     // Keep the provisional view available if the native operation is refused.
-    let result = if accept { apply_text(&mut pending.original, &pending.text)? } else { json!({}) };
+    let result = match accept {
+        false => json!({}),
+        true if pending.actions.is_empty() => apply_text(&mut pending.original, &pending.text)?,
+        true => commit_actions(&mut pending.original, &pending.actions)?,
+    };
     let pending = embedded.preview.take().ok_or("No AI preview is open")?;
     app.session = pending.original;
     if let Some(before) = pending.restore.filter(|_| !accept) {
@@ -553,5 +606,27 @@ mod tests {
             crate::Services::default(),
         );
         assert!(app.embedded.is_none());
+    }
+
+    #[test]
+    fn action_previews_apply_once_and_discard_cleanly() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Title\nBody")), Default::default());
+        app.embedded = Some(Embedded::default());
+        let before = app.session.doc.clone();
+        let actions: Vec<Action> =
+            serde_json::from_value(json!([{"command": "para.align", "params": {"value": "center"}, "where": {"kind": "document"}}])).unwrap();
+        assert_eq!(stage_actions(&mut app, "a".into(), actions.clone()), Ok(vec![true]));
+        assert_ne!(app.session.doc, before);
+        resolve_preview(&mut app, "a", false).unwrap();
+        assert_eq!(app.session.doc, before);
+        assert!(!app.session.can_undo());
+        stage_actions(&mut app, "b".into(), actions.clone()).unwrap();
+        resolve_preview(&mut app, "b", true).unwrap();
+        assert_eq!(app.session.undo_depth(), 1);
+        // The same request again changes nothing, so there is nothing to preview.
+        assert_eq!(stage_actions(&mut app, "c".into(), actions), Ok(vec![false]));
+        assert!(app.embedded.as_ref().unwrap().preview.is_none());
+        app.session.undo();
+        assert_eq!(app.session.doc, before);
     }
 }

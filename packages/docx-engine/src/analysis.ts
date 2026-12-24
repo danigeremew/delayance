@@ -130,6 +130,67 @@ function headingLevel(style: string): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+const ALIGNMENTS: Record<string, string> = {
+  center: 'center',
+  right: 'right',
+  end: 'right',
+  both: 'justify',
+  distribute: 'justify',
+};
+
+function isOn(props: XmlNode | undefined, tag: string): boolean {
+  const found = props && child(childrenOf(props), tag);
+  return Boolean(found) && !['0', 'false', 'none'].includes(attribute(found, 'val'));
+}
+
+/** A few words about a paragraph's look, so the AI can match or change it. */
+function paragraphFormat(block: XmlNode, style: string, level: number | undefined): string {
+  const props = child(childrenOf(block), 'pPr');
+  const runs = childrenOf(block).filter((node) => tagOf(node) === 'r' && inlineText(node).trim());
+  const every = (tag: string) =>
+    runs.length > 0 && runs.every((run) => isOn(child(childrenOf(run), 'rPr'), tag));
+  return [
+    level || !style || /^normal$/i.test(style) ? '' : `style ${style}`,
+    ALIGNMENTS[attribute(props && child(childrenOf(props), 'jc'), 'val')] ?? '',
+    props && child(childrenOf(props), 'numPr') ? 'list' : '',
+    every('b') ? 'bold' : '',
+    every('i') ? 'italic' : '',
+  ]
+    .filter(Boolean)
+    .join(', ')
+    .slice(0, 200);
+}
+
+type AnalysisObject = NonNullable<DocumentAnalysis['objects']>[number];
+
+/** Pictures, shapes and charts inside a block. What is drawn inside one of them is part of it. */
+function objectsIn(node: XmlNode): Omit<AnalysisObject, 'after'>[] {
+  const tag = tagOf(node);
+  if (['pPr', 'rPr', 'del', 'moveFrom'].includes(tag)) return [];
+  if (tag === 'drawing' || tag === 'pict' || tag === 'object') {
+    const find = (nodes: XmlNode[], wanted: (name: string) => boolean): XmlNode | undefined => {
+      for (const item of nodes) {
+        const found = wanted(tagOf(item)) ? item : find(childrenOf(item), wanted);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const inside = childrenOf(node);
+    const has = (name: string) => Boolean(find(inside, (value) => value === name));
+    const name = attribute(
+      find(inside, (value) => value === 'docPr'),
+      'descr',
+    ).slice(0, 200);
+    return [
+      {
+        kind: has('chart') ? 'chart' : has('pic') || has('imagedata') ? 'picture' : 'shape',
+        ...(name ? { name } : {}),
+      },
+    ];
+  }
+  return visibleChildren(node).flatMap(objectsIn);
+}
+
 function metadataValue(value: unknown): string | undefined {
   const text = textFrom(value).trim();
   return text || undefined;
@@ -149,6 +210,7 @@ export async function extractDocumentAnalysis(buffer: Buffer): Promise<DocumentA
   let paragraphIndex = 0;
   let tableCount = 0;
   let figureCount = 0;
+  const objects: AnalysisObject[] = [];
 
   for (const block of blocks(body ? childrenOf(body) : [])) {
     const text = blockText(block).trim();
@@ -160,9 +222,12 @@ export async function extractDocumentAnalysis(buffer: Buffer): Promise<DocumentA
         location: { kind: 'table', value: String(tableCount), excerpt: text.slice(0, 240) },
       });
       tableCount++;
+      objects.push(...objectsIn(block).map((item) => ({ ...item, after: nodes.length })));
       continue;
     }
-    const level = headingLevel(paragraphStyle(block));
+    const style = paragraphStyle(block);
+    const level = headingLevel(style);
+    const format = paragraphFormat(block, style, level);
     const bookmark = childrenOf(block)
       .filter((node) => tagOf(node) === 'bookmarkStart')
       .map((node) => attribute(node, 'name'))
@@ -173,6 +238,7 @@ export async function extractDocumentAnalysis(buffer: Buffer): Promise<DocumentA
         kind: level ? 'heading' : 'paragraph',
         text,
         ...(level ? { level } : {}),
+        ...(format ? { format } : {}),
         location: bookmark
           ? { kind: 'bookmark', value: bookmark, excerpt: text.slice(0, 240) }
           : {
@@ -183,8 +249,24 @@ export async function extractDocumentAnalysis(buffer: Buffer): Promise<DocumentA
       });
       if (/\b(?:figure|fig\.)\b/i.test(text)) figureCount++;
     }
+    objects.push(...objectsIn(block).map((item) => ({ ...item, after: nodes.length })));
     paragraphIndex++;
   }
+
+  const stylesXml = await zip.file('word/styles.xml')?.async('string');
+  const styleRows = stylesXml
+    ? asArray(
+        (
+          (parser.parse(stylesXml) as Record<string, unknown>).styles as
+            Record<string, Record<string, unknown> | Record<string, unknown>[]> | undefined
+        )?.style,
+      )
+    : [];
+  const styles = styleRows
+    .filter((row) => row['@_type'] === 'paragraph' || row['@_type'] === 'table')
+    .map((row) => String((row.name as Record<string, unknown> | undefined)?.['@_val'] ?? ''))
+    .filter((name) => name && name.length <= 200)
+    .slice(0, 100);
 
   const commentsXml = await zip.file('word/comments.xml')?.async('string');
   const commentsRoot = commentsXml
@@ -225,5 +307,7 @@ export async function extractDocumentAnalysis(buffer: Buffer): Promise<DocumentA
     tableCount,
     figureCount,
     commentCount,
+    ...(objects.length ? { objects } : {}),
+    ...(styles.length ? { styles } : {}),
   };
 }

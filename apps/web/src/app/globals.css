@@ -1636,6 +1636,15 @@ body {
   color: var(--dl-fg);
 }
 
+.dl-ai-changes {
+  margin: 0.35rem 0;
+  padding-left: 1.1rem;
+  list-style: disc;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .dl-tabrow-bar {
   position: absolute;
   top: 0;
@@ -1648,13 +1657,18 @@ body {
   pointer-events: auto;
 }
 
-.dl-tabrow-bar .dl-app-brand {
+/* The link itself is placed, so all of the logo is its target. */
+.dl-tabrow-bar > a {
   position: absolute;
   top: 0;
   bottom: 0;
   left: 0.75rem;
   display: flex;
   align-items: center;
+}
+
+.dl-tabrow-bar .dl-app-brand {
+  display: flex;
   margin: 0;
 }
 

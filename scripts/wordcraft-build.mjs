@@ -19,7 +19,7 @@ import {
   versionAssets,
 } from './wordcraft-assets.mjs';
 
-const integrationFiles = ['upstream.patch', 'delayance.rs', 'embedded.rs'];
+const integrationFiles = ['upstream.patch', 'delayance.rs', 'embedded.rs', 'actions.rs'];
 
 export function run(command, args, cwd, options = {}) {
   const result = spawnSync(command, args, { cwd, stdio: 'inherit', ...options });
@@ -95,6 +95,10 @@ export function prepare({ root, config = readConfig(root), revision = config.rev
       copyFileSync(
         join(integration, 'embedded.rs'),
         join(extracted, 'crates/ui-egui/src/embedded.rs'),
+      );
+      copyFileSync(
+        join(integration, 'actions.rs'),
+        join(extracted, 'crates/ui-egui/src/actions.rs'),
       );
       writeFileSync(
         join(temporary, 'prepared.json'),

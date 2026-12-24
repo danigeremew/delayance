@@ -266,6 +266,33 @@ impl Bridge {
                 self.selection = None;
                 Ok(json!({}))
             }
+            "preview-actions" => {
+                if !self.writable || self.saving.is_some() || app.embedded.as_ref().is_none_or(|e| e.preview.is_some()) {
+                    return Err("Resolve the current preview before requesting another".into());
+                }
+                let id =
+                    params.get("id").and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 100).ok_or("Invalid proposal ID")?.to_string();
+                // Unlike text, actions name their place, so only the document has to be the same.
+                let captured = self.selection.as_ref().ok_or("Capture the cursor before generating")?;
+                if params.get("handle").and_then(Value::as_str) != Some(captured.handle.as_str())
+                    || app.session.rev() != captured.revision
+                    || app.session.document_id() != captured.document_id
+                {
+                    return Err("The document changed while AI was working. Ask again".into());
+                }
+                let actions = params.get("actions").cloned().and_then(|v| serde_json::from_value(v).ok()).ok_or("Invalid actions")?;
+                app.session.sel = captured.selection.clone();
+                // Errors are part of the reply: the host can ask the AI to correct them.
+                Ok(match wordcraft_ui_egui::embedded::stage_actions(app, id, actions) {
+                    Ok(changed) => {
+                        if changed.contains(&true) {
+                            self.selection = None;
+                        }
+                        json!({"changed": changed, "errors": []})
+                    }
+                    Err(errors) => json!({"changed": [], "errors": errors}),
+                })
+            }
             "selection" => self.capture(app),
             "select-passage" => {
                 let paragraphs = params

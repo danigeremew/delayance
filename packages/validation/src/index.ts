@@ -159,6 +159,13 @@ export const officeAiRequestSchema = z.object({
   selectedText: z.string().max(50000).default(''),
   /** How hard the model thinks, for providers and models that offer the choice. */
   effort: z.enum(['low', 'medium', 'high']).optional(),
+  /** Asks the AI to fix operations the editor refused, in place of that proposal. */
+  correction: z
+    .object({
+      proposalId: z.string().uuid(),
+      errors: z.array(z.string().max(500)).min(1).max(50),
+    })
+    .optional(),
 });
 
 export const officeTextRevisionSchema = z
@@ -180,6 +187,67 @@ export const officeTextRevisionSchema = z
     version: z.number().int().nonnegative(),
   })
   .strict();
+
+export const wordcraftActionsResultSchema = z.object({
+  changed: z.array(z.boolean()).max(50),
+  errors: z.array(z.string()).max(50),
+});
+
+const officeParagraphSchema = z
+  .object({ text: z.string().min(1).max(50000), occurrence: z.number().int().positive() })
+  .strict();
+
+/** Commands for the editor to run, with each place named so it can be found again. */
+export const officeActionsRevisionSchema = z
+  .object({
+    type: z.literal('office-actions'),
+    items: z
+      .array(
+        z
+          .object({
+            command: z.string().min(1).max(100),
+            params: z.record(z.unknown()),
+            where: z.discriminatedUnion('kind', [
+              z.object({ kind: z.literal('document') }).strict(),
+              z.object({ kind: z.literal('selection') }).strict(),
+              z
+                .object({
+                  kind: z.literal('paragraphs'),
+                  from: officeParagraphSchema,
+                  to: officeParagraphSchema,
+                  words: z.string().min(1).max(5000).optional(),
+                })
+                .strict(),
+              z
+                .object({
+                  kind: z.literal('table'),
+                  index: z.number().int().positive(),
+                  of: z.number().int().positive(),
+                  row: z.number().int().positive().optional(),
+                  column: z.number().int().positive().optional(),
+                })
+                .strict(),
+              z
+                .object({
+                  kind: z.literal('object'),
+                  index: z.number().int().positive(),
+                  of: z.number().int().positive(),
+                })
+                .strict(),
+            ]),
+            at: z.enum(['before', 'after']).optional(),
+            /** What the user reads before accepting. */
+            label: z.string().max(500),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(50),
+    fileHash: z.string().regex(/^[a-f0-9]{64}$/),
+    version: z.number().int().nonnegative(),
+  })
+  .strict();
+export type OfficeActionsRevision = z.infer<typeof officeActionsRevisionSchema>;
 
 export const officeAiAcceptanceSchema = z
   .object({

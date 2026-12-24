@@ -54,6 +54,7 @@ function fixture(t) {
   git('restore', 'example.txt');
   writeFileSync(join(integration, 'delayance.rs'), '// bridge v1\n');
   writeFileSync(join(integration, 'embedded.rs'), '// layout v1\n');
+  writeFileSync(join(integration, 'actions.rs'), '// actions v1\n');
   return { root, upstream, integration, git, config: { revision } };
 }
 

@@ -22,6 +22,14 @@ export type EditorCommand =
   | { type: 'search-commands' }
   | { type: 'uno'; command: string; args?: Record<string, unknown> };
 
+/** One Wordcraft command and where it applies, as checked by the API. */
+export interface EditorAction {
+  command: string;
+  params: Record<string, unknown>;
+  where: Record<string, unknown>;
+  at?: 'before' | 'after';
+}
+
 export interface EditorAdapter {
   openDocument(): Promise<void>;
   focus(): Promise<void>;
@@ -40,6 +48,12 @@ export interface EditorAdapter {
     action: 'insert' | 'replace';
     text: string;
   }): Promise<void>;
+  /** Previews commands. Says which of them changed anything, or why they could not run. */
+  previewActions(proposal: {
+    id: string;
+    handle: string;
+    actions: EditorAction[];
+  }): Promise<{ changed: boolean[]; errors: string[] }>;
   commitPreview(id: string): Promise<void>;
   discardPreview(id: string): Promise<void>;
   subscribePreview(
