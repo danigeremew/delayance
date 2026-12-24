@@ -153,7 +153,7 @@ export function buildOfficeMessages(input: {
     review: 'review: put the findings in answer; text stays empty.',
     write: 'write: put the complete new draft in text and a short summary in answer.',
     edit: input.selectedText.trim()
-      ? 'edit: put the complete replacement for selectedText in text and a short summary in answer. Do not set target.'
+      ? 'edit: put the complete replacement for selectedText in text and a short summary in answer. To add content next to it, keep selectedText in text and add to it. Do not set target.'
       : 'edit: set target to the first and last paragraph number you replace (one contiguous run of body paragraphs, or a single heading), put their complete replacement in text and a short summary in answer.',
     clarify:
       'clarify: only when you cannot tell what to change, ask one short question in answer; text stays empty.',

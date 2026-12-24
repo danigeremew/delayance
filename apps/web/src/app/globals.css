@@ -1011,6 +1011,7 @@ body {
   gap: 0.35rem;
 }
 
+.dl-ai-settings-field > input,
 .dl-ai-settings-input-row input {
   flex: 1;
   font-size: 0.8rem;
@@ -1027,6 +1028,7 @@ body {
   -webkit-text-security: disc;
 }
 
+.dl-ai-settings-field > input:focus,
 .dl-ai-settings-input-row input:focus {
   outline: none;
   border-color: var(--dl-accent);

@@ -163,7 +163,9 @@ export class OfficeAiService {
       auto: [
         'answer' as const,
         ...(roleAtLeast(role, 'reviewer') ? ['review' as const] : []),
-        ...(canEditContent(role) ? ['edit' as const, 'write' as const] : []),
+        ...(canEditContent(role) ? ['edit' as const] : []),
+        // Write inserts at a cursor, so a selection rules it out: additions go through Edit.
+        ...(canEditContent(role) && !request.selectedText.trim() ? ['write' as const] : []),
         'clarify' as const,
       ],
     }[mode];
@@ -240,17 +242,17 @@ export class OfficeAiService {
     const action =
       allowed.length === 1 ? allowed[0] : (reply.action ?? (mode === 'edit' ? 'edit' : undefined));
     if (!action) throw new BadRequestException('The AI did not say what to do. Retry the request.');
+    const selected = request.selectedText.trim() ? request.selectedText : '';
+    if (action === 'write' && selected && canEditContent(role))
+      throw new BadRequestException(
+        'Place the cursor without selecting text to add new content, then retry.',
+      );
     if (!allowed.includes(action))
       throw new ForbiddenException('Your role does not allow that change to this document.');
     const resolved = action === 'answer' || action === 'clarify' ? 'ask' : action;
     const editing = action === 'write' || action === 'edit';
     if (editing && !reply.text.trim())
       throw new BadRequestException('The AI returned no proposed text. Retry the request.');
-    const selected = request.selectedText.trim() ? request.selectedText : '';
-    if (action === 'write' && selected)
-      throw new BadRequestException(
-        'Place the cursor without selecting text to add new content, then retry.',
-      );
     const passage =
       action === 'edit' && !selected && reply.target
         ? passageAt(analysis.nodes, reply.target)

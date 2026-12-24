@@ -1423,12 +1423,13 @@ export function AiPanel({
               <div className="dl-ai-bubble dl-ai-bubble-assistant">
                 <div className="dl-ai-bubble-meta">
                   Assistant
-                  <span className="dl-ai-status-tag" data-status={p.status}>
-                    {p.status}
-                    {p.mode !== 'ask' && Array.isArray(p.ops) && p.ops.length
-                      ? ` · ${p.ops.length} op(s)`
-                      : ''}
-                  </span>
+                  {/* An answer has nothing to accept, so it is never "pending". */}
+                  {p.status !== 'pending' || p.ops.length ? (
+                    <span className="dl-ai-status-tag" data-status={p.status}>
+                      {p.status}
+                      {p.mode !== 'ask' && p.ops.length ? ` · ${p.ops.length} op(s)` : ''}
+                    </span>
+                  ) : null}
                 </div>
                 {p.answer && !officeRevision(p.ops[0]) ? (
                   <p className="dl-ai-bubble-body">{p.answer}</p>

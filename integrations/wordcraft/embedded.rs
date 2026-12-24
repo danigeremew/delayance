@@ -86,12 +86,16 @@ pub struct Preview {
     pub original: wordcraft_engine::Session,
     pub start: wordcraft_doc::Pos,
     pub end: wordcraft_doc::Pos,
+    /// Where the user was before a passage was selected for them; discarding returns there.
+    restore: Option<wordcraft_engine::Selection>,
     pub decision: Option<bool>,
 }
 
 pub struct Embedded {
     pub preview: Option<Preview>,
     preview_controls: Option<(Rect, Rect)>,
+    /// The passage selected for a preview, and the selection it took the place of.
+    passage: Option<(wordcraft_engine::Selection, wordcraft_engine::Selection)>,
     pub host: Option<HostLayout>,
     pub snapshot: Value,
     center: Rect,
@@ -101,7 +105,7 @@ pub struct Embedded {
 
 impl Default for Embedded {
     fn default() -> Self {
-        Self { preview_controls: None, preview: None, host: None, snapshot: Value::Null, center: Rect::ZERO, top: 0.0, bottom: 0.0 }
+        Self { preview_controls: None, passage: None, preview: None, host: None, snapshot: Value::Null, center: Rect::ZERO, top: 0.0, bottom: 0.0 }
     }
 }
 
@@ -199,7 +203,12 @@ pub fn select_passage(app: &mut WordApp, wanted: &[String], occurrence: u64) -> 
         end = p.text.len();
     }
     app.session.close_typing();
+    let before = app.session.sel.clone();
     app.session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(first, 0), focus: wordcraft_doc::Pos::body(last, end) };
+    let selected = app.session.sel.clone();
+    if let Some(embedded) = &mut app.embedded {
+        embedded.passage = Some((selected, before));
+    }
     app.canvas.scroll_to_caret = true;
     Ok(())
 }
@@ -221,7 +230,8 @@ pub fn stage_preview(app: &mut WordApp, id: String, text: String) -> Result<(), 
     provisional.dirty = false;
     let original = std::mem::replace(&mut app.session, provisional);
     let embedded = app.embedded.as_mut().ok_or("Embedded editor required")?;
-    embedded.preview = Some(Preview { id, text, original, start, end, decision: None });
+    let restore = embedded.passage.take().filter(|(selected, _)| *selected == original.sel).map(|(_, before)| before);
+    embedded.preview = Some(Preview { id, text, original, start, end, restore, decision: None });
     Ok(())
 }
 
@@ -235,6 +245,9 @@ pub fn resolve_preview(app: &mut WordApp, id: &str, accept: bool) -> Result<Valu
     let result = if accept { apply_text(&mut pending.original, &pending.text)? } else { json!({}) };
     let pending = embedded.preview.take().ok_or("No AI preview is open")?;
     app.session = pending.original;
+    if let Some(before) = pending.restore.filter(|_| !accept) {
+        app.session.sel = before;
+    }
     app.canvas.want_focus = true;
     app.canvas.scroll_to_caret = true;
     Ok(result)
@@ -496,6 +509,14 @@ mod tests {
         // The first match spans an empty paragraph, which goes with it.
         select_passage(&mut app, &passage, 1).unwrap();
         assert_eq!(app.session.selected_text(), "Same\n\nSame two");
+
+        // Discarding a preview of a passage the user never selected puts their cursor back.
+        app.run("select.all", json!({})).unwrap();
+        let before = app.session.sel.clone();
+        select_passage(&mut app, &passage, 1).unwrap();
+        stage_preview(&mut app, "q".into(), "Unwanted".into()).unwrap();
+        resolve_preview(&mut app, "q", false).unwrap();
+        assert!(app.session.sel == before);
     }
     #[test]
     fn standalone_has_no_host_reservations_or_theme() {

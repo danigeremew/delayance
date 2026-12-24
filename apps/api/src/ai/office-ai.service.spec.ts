@@ -309,6 +309,15 @@ describe('Wordcraft AI', () => {
     expect(JSON.parse(messages[4].content)).toMatchObject({ instruction: 'Make it shorter' });
   });
 
+  it('does not offer Write in Auto while text is selected', async () => {
+    const fixture = setup();
+    fixture.completeStructured.mockResolvedValue({ action: 'edit', answer: 'Added', text: 'Kept' });
+    await fixture.run('auto', 'owner', 'Selected words');
+    const request = JSON.parse(fixture.completeStructured.mock.calls[0]?.[0].at(-1).content);
+    const offered = (request.actions as string[]).map((action) => action.split(':')[0]);
+    expect(offered).toEqual(['answer', 'review', 'edit', 'clarify']);
+  });
+
   it('requires the same user and a writable WOPI session before accepting', async () => {
     const fixture = setup();
     fixture.sessionForToken.mockResolvedValue({
